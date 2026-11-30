@@ -12,20 +12,43 @@ ENDIF()
 STRING(TOLOWER ${TARGET_NAME} TARGET_NAME)
 SET(TARGET_PLATFORM_NAME riscv CACHE STRING "No Target Architecture specified. Assuming softvector for riscv (RVV).")
 
+########### options ##################
+
+OPTION(SOFTVECTOR_SHARED "Build softvector as a shared library (else static)" ON)
+
+# By default, softvector builds and links its bundled softfloat (spike's
+# softfloat). A project that has its own softfloat can use that instead, which
+# avoids two copies of softfloat (and of its global state, e.g. the exception
+# flags and rounding mode) in one program.
+OPTION(SOFTVECTOR_BUNDLED_SOFTFLOAT "Build and link the bundled (spike) softfloat" ON)
+# Only used if SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF:
+#   SOFTVECTOR_SOFTFLOAT_TARGET:     softfloat target to link. Its include
+#                                    directories must provide softfloat.h,
+#                                    internals.h, specialize.h and platform.h.
+#   SOFTVECTOR_SOFTFLOAT_EXT_HEADER: header that declares the functions of
+#                                    spike's softfloat that Berkeley softfloat
+#                                    lacks (f*_classify, f*_max, f*_min,
+#                                    f*_recip7, f*_rsqrte7, f*_to_i16,
+#                                    f*_to_ui16), which the target must define.
+SET(SOFTVECTOR_SOFTFLOAT_TARGET "" CACHE STRING "softfloat target, if SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF")
+SET(SOFTVECTOR_SOFTFLOAT_EXT_HEADER "" CACHE STRING "Header declaring the spike softfloat extensions, if SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF")
+
 ########### softvector lib ############
 
 IF(WIN32)
     SET(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 ENDIF()
 
-ADD_LIBRARY(${PROJECT_NAME} SHARED
+IF(SOFTVECTOR_SHARED)
+    SET(SOFTVECTOR_LIBRARY_TYPE SHARED)
+ELSE()
+    SET(SOFTVECTOR_LIBRARY_TYPE STATIC)
+ENDIF()
+
+ADD_LIBRARY(${PROJECT_NAME} ${SOFTVECTOR_LIBRARY_TYPE}
     src/target/${TARGET_PLATFORM_NAME}/softvector.cpp
     src/target/${TARGET_PLATFORM_NAME}/softmatrix.cpp
-    src/vpu/softvector-element.cpp
-    src/vpu/softvector-vector.cpp
-    src/vpu/softvector-register.cpp
     src/target/${TARGET_PLATFORM_NAME}/base/base.cpp
-    src/target/${TARGET_PLATFORM_NAME}/lsu/lsu.cpp
     src/target/${TARGET_PLATFORM_NAME}/arithmetic/softfloat-extension.cpp
     ${TARGET_SRCS}
 )
@@ -33,20 +56,27 @@ ADD_LIBRARY(${PROJECT_NAME} SHARED
 # SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -fstrict-aliasing -Werror")
 SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -Ofast")
 
-# Set NO_ETISS to build using own softfloat library
-# SET(NO_ETISS OFF CACHE BOOL "Use softvector softfloat instead of ETISS softfloat.")
-# IF(NO_ETISS)
-MESSAGE("Using softvector softfloat")
-ADD_SUBDIRECTORY(lib)
-TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME} SYSTEM PUBLIC
-    lib/sf-spike/include
-)
-# ELSE()
-# 	target_compile_definitions(${PROJECT_NAME} PRIVATE ETISS_SOFTFLOAT)
-# 	MESSAGE("Using ETISS softfloat")
-# ENDIF()
+IF(SOFTVECTOR_BUNDLED_SOFTFLOAT)
+    MESSAGE(STATUS "softvector: using bundled softfloat")
+    ADD_SUBDIRECTORY(lib)
+    TARGET_LINK_LIBRARIES(${PROJECT_NAME} PUBLIC sv-sf)
+ELSE()
+    IF(NOT TARGET "${SOFTVECTOR_SOFTFLOAT_TARGET}")
+        MESSAGE(FATAL_ERROR "softvector: SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF, but SOFTVECTOR_SOFTFLOAT_TARGET "
+                            "('${SOFTVECTOR_SOFTFLOAT_TARGET}') is not a target")
+    ENDIF()
+    IF(NOT SOFTVECTOR_SOFTFLOAT_EXT_HEADER)
+        MESSAGE(FATAL_ERROR "softvector: SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF, but SOFTVECTOR_SOFTFLOAT_EXT_HEADER is not set")
+    ENDIF()
+    MESSAGE(STATUS "softvector: using softfloat target ${SOFTVECTOR_SOFTFLOAT_TARGET}")
+    TARGET_LINK_LIBRARIES(${PROJECT_NAME} PUBLIC ${SOFTVECTOR_SOFTFLOAT_TARGET})
+    TARGET_COMPILE_DEFINITIONS(${PROJECT_NAME} PRIVATE
+        SOFTVECTOR_SOFTFLOAT_EXT_HEADER="${SOFTVECTOR_SOFTFLOAT_EXT_HEADER}"
+    )
+ENDIF()
 
-TARGET_LINK_LIBRARIES(${PROJECT_NAME} PUBLIC sv-sf)
+# The public headers (e.g. lsu/lsu.hpp) need C++20, also in projects that use them
+TARGET_COMPILE_FEATURES(${PROJECT_NAME} PUBLIC cxx_std_20)
 
 TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME} PUBLIC
     include/target/${TARGET_PLATFORM_NAME}

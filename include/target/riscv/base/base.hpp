@@ -28,32 +28,6 @@
 #include "stddef.h"
 
 //////////////////////////////////////////////////////////////////////////////////////
-/// \brief This space concludes basic helpers for Illegal-Instruction-related stuff.
-namespace VILL
-{
-
-typedef enum VPU_RETURN
-{
-    NO_EXCEPT = 0,
-    NO_EXCEPT_FP_SAT, // Saturating FP operation did saturate
-    DST_VEC_ILL,
-    SRC1_VEC_ILL,
-    SRC2_VEC_ILL,
-    SRC3_VEC_ILL,
-    WIDENING_OVERLAP_VD_VS1_ILL,
-    WIDENING_OVERLAP_VD_VS2_ILL,
-    NARROWING_OVERLAP_VD_VS2_ILL,
-    DST_REG_SRC_REG_OVERLAP_ILL,
-    DST_REG_MASK_REG_OVERLAP_ILL,
-    DST_VEC_SRC_REG_OVERLAP_ILL,
-    DST_VEC_MASK_REG_OVERLAP_ILL,
-    VMVR_SIMM_ILL,
-    VFMV_VEC_ILL,
-} vpu_return_t;
-
-}
-
-//////////////////////////////////////////////////////////////////////////////////////
 /// \brief This space concludes basic helpers for VTYPE-related configuration fields.
 namespace VTYPE
 {
@@ -206,23 +180,6 @@ inline constexpr auto operator""_i64(unsigned long long value) -> int64_t
     return static_cast<int64_t>(value);
 }
 
-struct VInstrInfo
-{
-    uint64_t lmul_num = 1_u64;            //!< EMUL numerator
-    uint64_t lmul_denom = 1_u64;          //!< EMUL denominator
-    uint32_t sew = 8_u64;                 //!< Selected element width (bit)
-    uint16_t vector_length = 0U;          //!< Vector length (elements)
-    uint16_t vector_register_length = 0U; //!< Length of a vector register (bit)
-    uint16_t start_element = 0U;          //!< First element to be processed (index)
-    bool masked = false;                  //!< True if masked instruction, false otherwise
-    bool signed_op = false;               //!< True if the operation is signed, false otherwise
-    bool zero_extend_immediate = false;   //!< True if the immediate is to be explicitly zero extended
-    bool wide_vd = false;                 //!< True if this vector uses width 2*SEW
-    bool wide_vs2 = false;                //!< True if this vector uses width 2*SEW
-    bool wide_vs1 = false;                //!< True if this vector uses width 2*SEW
-};
-
-constexpr auto xlen_32_bytes = 4;
 
 // Masks for 5 bit immediate
 constexpr uint64_t imm_msb_mask = 0x10_u64;

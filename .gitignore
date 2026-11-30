@@ -1,3 +1,5 @@
 **build**
 .cache/
 opencode.json
+# unit test output (softvector-test --log, default log/ relative to the working directory)
+test/target/*/log/

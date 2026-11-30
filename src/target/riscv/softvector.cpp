@@ -49,7 +49,7 @@
 #include "base/base.hpp"
 #include "lsu/lsu.hpp"
 
-#include "softfloat.h"
+#include "arithmetic/softfloat-include.hpp"
 
 /* --- Private structs & enums --- */
 
@@ -397,9 +397,6 @@ inline constexpr void dispatch_sew_mask_wide(unsigned const sew, bool const mask
 /* --- Private function declarations --- */
 
 // Helper declarations
-
-template <typename VectorElementType, bool IsSigned>
-auto dump_v_register(unsigned v_register, unsigned vlen, void *const vector_field) -> void;
 
 inline constexpr auto decode_sew(uint32_t vtype) -> unsigned;
 
@@ -2339,61 +2336,6 @@ MatrixVtype decode_matrix_vtype(uint32_t vtype)
     };
 }
 
-template <typename T>
-void print_v_matrix(T *const vector_elements, unsigned const lambda, unsigned const vlen, unsigned v_register,
-                    unsigned widening, unsigned lmul)
-{
-    auto const sew = sizeof(T) * 8;
-    auto const elements_per_register = vlen / sew;
-    auto const v_base = v_register * elements_per_register;
-
-    std::printf("v%u: ", v_register);
-
-    auto const cols = lambda * lmul * widening;
-    auto const rows = (vlen / sew) / lambda;
-    for (size_t row = 0; row < rows; ++row)
-    {
-        for (size_t col = 0; col < cols; ++col)
-        {
-            auto const v_offset = (col / lambda) * elements_per_register;
-            auto const v_element = (row * lambda) + (col % lambda);
-            std::printf("| %x ", vector_elements[v_base + v_offset + v_element]);
-        }
-        std::printf(" |\n\n");
-    }
-}
-
-/* --- Private function definitions --- */
-
-// Helper definitions
-
-template <typename VectorElementType, bool IsSigned>
-auto dump_v_register(unsigned v_register, unsigned vlen, void *const vector_field) -> void
-{
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    auto const sew = sizeof(VectorElementType) * 8;
-    auto const elements_per_register = vlen / sew;
-    auto const v_base = v_register * elements_per_register;
-
-    std::printf("v%u: ", v_register);
-    if constexpr (IsSigned)
-    {
-        for (int i = 0; i < elements_per_register; ++i)
-        {
-            std::printf("%x | ", vector_elements[v_base + i]);
-        }
-        std::printf("\n");
-    }
-    else
-    {
-        for (int i = 0; i < elements_per_register; ++i)
-        {
-            std::printf("%x ", vector_elements[v_base + i]);
-        }
-        std::printf("\n");
-    }
-}
-
 template <SignType Sign>
 inline constexpr uint64_t get_scalar(void *const scalar_field, unsigned const sew, unsigned const xlen,
                                      unsigned const rs1)
@@ -3887,275 +3829,109 @@ uint16_t vcfg_concatEEW(uint8_t const mew, uint8_t const width)
     return (VTYPE::concatEEW(mew, width));
 }
 
+namespace
+{
+
+// Registers per field of an access with the given EEW, or 0 if EMUL is not in [1/8, 8]
+uint8_t emul_field_registers(uint16_t const vtype, uint16_t const eew)
+{
+    VTYPE::VTYPE const vt(vtype);
+    uint64_t const z_emul = eew * vt._z_lmul;
+    uint64_t const n_emul = vt._sew * vt._n_lmul;
+    if ((n_emul > z_emul * 8) || (z_emul > n_emul * 8))
+    {
+        return 0;
+    }
+    return VLSU::field_registers(eew, vt._sew, vt._z_lmul, vt._n_lmul);
+}
+
+template <VLSU::Direction Dir>
+uint8_t strided_raw(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t const vm,
+                    uint16_t const eew, uint8_t const nf, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
+                    uint32_t const vl, uint64_t const mem_offset, int64_t const stride)
+{
+    auto const field_registers = emul_field_registers(vtype, eew);
+    if (field_registers == 0)
+    {
+        return 1;
+    }
+    VLSU::RawMemory raw{ .memory = memory };
+    VLSU::Access const access{
+        .vector_field = static_cast<uint8_t *>(vector_field),
+        .vlen_bytes = vlen / 8,
+        .vl = vl,
+        .vstart = vstart,
+        .masked = vm == 0,
+        .vd = vd,
+        .nf = nf,
+        .field_registers = field_registers,
+    };
+    VLSU::strided<Dir>(raw, access, eew / 8, mem_offset, stride);
+    return 0;
+}
+
+} // namespace
+
 uint8_t vload_encoded_unitstride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                                  uint16_t const eew, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
                                  uint32_t const vl, uint64_t const mem_offset)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * 8) || (_z_emul > _n_emul * 8))
-        return 1;
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_readMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            buff[i] = memory[addr + i];
-    };
-
-    VLSU::load_eew(f_readMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8, vd, mem_offset, vstart, pVm,
-                   eew / 8);
-
-    return (0);
+    return strided_raw<VLSU::Direction::Load>(vector_field, memory, vtype, pVm, eew, 1, vd, vstart, vlen, vl,
+                                              mem_offset, eew / 8);
 }
 
 uint8_t vload_encoded_stride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                              uint16_t const eew, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
                              uint32_t const vl, uint64_t const mem_offset, int16_t const stride)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * 8) || (_z_emul > _n_emul * 8))
-    {
-        return 1;
-    }
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_readMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            buff[i] = memory[addr + i];
-    };
-
-    VLSU::load_eew(f_readMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8, vd, mem_offset, vstart, pVm,
-                   stride);
-
-    return (0);
+    return strided_raw<VLSU::Direction::Load>(vector_field, memory, vtype, pVm, eew, 1, vd, vstart, vlen, vl,
+                                              mem_offset, stride);
 }
 
 uint8_t vload_segment_unitstride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                                  uint16_t const eew, uint8_t pNF, uint8_t const vd, uint16_t const vstart,
                                  uint32_t const vlen, uint32_t const vl, uint64_t const mem_offset)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * pNF * 8) || (_z_emul * pNF > _n_emul * 8))
-        return 1;
-    if ((vd + pNF * _z_emul / _n_emul) > 32)
-        return 1;
-    if (vstart >= vl)
-        return (0);
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_readMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            buff[i] = memory[addr + i];
-    };
-
-    uint16_t _vstart = vstart;
-    uint64_t _moffset = mem_offset;
-
-    for (int i = 0; i < pNF; ++i)
-    {
-        VLSU::load_eew(f_readMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8, vd + (i * _z_emul / _n_emul),
-                       _moffset, _vstart, pVm, eew / 8);
-        _moffset += (vl - _vstart) * eew / 8;
-        _vstart = 0;
-    }
-
-    return (0);
+    return strided_raw<VLSU::Direction::Load>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
+                                              mem_offset, pNF * (eew / 8));
 }
 
 uint8_t vload_segment_stride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                              uint16_t const eew, uint8_t pNF, uint8_t const vd, uint16_t const vstart,
                              uint32_t const vlen, uint32_t const vl, uint64_t const mem_offset, int16_t const stride)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * pNF * 8) || (_z_emul * pNF > _n_emul * 8))
-        return 1;
-    if ((vd + pNF * _z_emul / _n_emul) > 32)
-        return 1;
-    if (vstart >= vl)
-        return (0);
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_readMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            buff[i] = memory[addr + i];
-    };
-
-    uint16_t _vstart = vstart;
-    uint64_t _moffset = mem_offset;
-
-    for (int i = 0; i < pNF; ++i)
-    {
-        _moffset = mem_offset + i * eew / 8;
-        VLSU::load_eew(f_readMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8, vd + (i * _z_emul / _n_emul),
-                       _moffset, _vstart, pVm, stride);
-        _vstart = 0;
-    }
-
-    return (0);
+    return strided_raw<VLSU::Direction::Load>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
+                                              mem_offset, stride);
 }
 
 uint8_t vstore_encoded_unitstride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                                   uint16_t const eew, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
                                   uint32_t const vl, uint64_t const mem_offset)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * 8) || (_z_emul > _n_emul * 8))
-        return 1;
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_writeMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            memory[addr + i] = buff[i];
-    };
-
-    VLSU::store_eew(f_writeMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8, vd, mem_offset, vstart, pVm,
-                    eew / 8);
-
-    return (0);
+    return strided_raw<VLSU::Direction::Store>(vector_field, memory, vtype, pVm, eew, 1, vd, vstart, vlen, vl,
+                                               mem_offset, eew / 8);
 }
 
 uint8_t vstore_encoded_stride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                               uint16_t const eew, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
                               uint32_t const vl, uint64_t const mem_offset, int16_t const stride)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * 8) || (_z_emul > _n_emul * 8))
-        return 1;
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_writeMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            memory[addr + i] = buff[i];
-    };
-    VLSU::store_eew(f_writeMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8, vd, mem_offset, vstart, pVm,
-                    stride);
-
-    return (0);
+    return strided_raw<VLSU::Direction::Store>(vector_field, memory, vtype, pVm, eew, 1, vd, vstart, vlen, vl,
+                                               mem_offset, stride);
 }
 
 uint8_t vstore_segment_unitstride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                                   uint16_t const eew, uint8_t pNF, uint8_t const vd, uint16_t const vstart,
                                   uint32_t const vlen, uint32_t const vl, uint64_t const mem_offset)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * pNF * 8) || (_z_emul * pNF > _n_emul * 8))
-        return 1;
-    if ((vd + pNF * _z_emul / _n_emul) > 32)
-        return 1;
-    if (vstart >= vl)
-        return (0);
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_writeMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            memory[addr + i] = buff[i];
-    };
-
-    uint16_t _vstart = vstart;
-    uint64_t _moffset = mem_offset;
-
-    for (int i = 0; i < pNF; ++i)
-    {
-        VLSU::store_eew(f_writeMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8,
-                        vd + (i * _z_emul / _n_emul), _moffset, _vstart, pVm, eew / 8);
-        _moffset += (vl - _vstart) * eew / 8;
-        _vstart = 0;
-    }
-
-    return (0);
+    return strided_raw<VLSU::Direction::Store>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
+                                               mem_offset, pNF * (eew / 8));
 }
 
 uint8_t vstore_segment_stride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
                               uint16_t const eew, uint8_t pNF, uint8_t const vd, uint16_t const vstart,
                               uint32_t const vlen, uint32_t const vl, uint64_t const mem_offset, int16_t const stride)
 {
-    VTYPE::VTYPE _vt(vtype);
-    uint64_t _z_emul = eew * _vt._z_lmul;
-    uint64_t _n_emul = _vt._sew * _vt._n_lmul;
-
-    if ((_n_emul > _z_emul * pNF * 8) || (_z_emul * pNF > _n_emul * 8))
-        return 1;
-    if ((vd + pNF * _z_emul / _n_emul) > 32)
-        return 1;
-    if (vstart >= vl)
-        return (0);
-
-    uint8_t *VectorRegField;
-
-    VectorRegField = static_cast<uint8_t *>(vector_field);
-
-    std::function<void(std::size_t, uint8_t *, std::size_t)> f_writeMem =
-        [memory](std::size_t addr, uint8_t *buff, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i)
-            memory[addr + i] = buff[i];
-    };
-
-    uint16_t _vstart = vstart;
-    uint64_t _moffset = mem_offset;
-    for (int i = 0; i < pNF; ++i)
-    {
-        _moffset = mem_offset + i * eew / 8;
-        VLSU::store_eew(f_writeMem, VectorRegField, _z_emul, _n_emul, eew / 8, vl, vlen / 8,
-                        vd + (i * _z_emul / _n_emul), _moffset, _vstart, pVm, stride);
-        _moffset += (vl - _vstart) * eew / 8;
-        _vstart = 0;
-    }
-
-    return (0);
+    return strided_raw<VLSU::Direction::Store>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
+                                               mem_offset, stride);
 }

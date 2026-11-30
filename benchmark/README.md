@@ -4,10 +4,9 @@ This directory contains micro-benchmarks for the SoftVector library. They exerci
 the public `extern "C"` API that an instruction-set simulator calls to execute RVV
 vector instructions against a vector register file.
 
-The benchmarks target the *non-legacy* hot path: the templated element-dispatcher
-kernels in `src/target/riscv/softvector.cpp` and the soft-float helpers in
-`lib/softfloat-spike`. (The legacy `vpu/` `SVector`/`SVElement` code is excluded
-by design — see the project's own notes.)
+The benchmarks target the hot path: the templated element-dispatcher kernels in
+`src/target/riscv/softvector.cpp` and the soft-float helpers in
+`lib/softfloat-spike`.
 
 ## Building
 
