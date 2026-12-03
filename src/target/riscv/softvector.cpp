@@ -2069,6 +2069,10 @@ uint8_t vslide1down_vx(void *const vector_field, void *const scalar_field, uint1
     auto const sew = decode_sew(vtype);
     auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
 
+    // Regular slide down with offset 1, before the last element is written:
+    // vd may be vs2 (allowed for slide-down), and the slide reads vs2[vl - 1]
+    slidedown(vector_field, vd, vs2, vlen, sew, instruction_mask_bit, vstart, 1, vl - 1, vlmax);
+
     if (!is_masked_instruction(instruction_mask_bit) ||
         !is_masked_element((static_cast<uint8_t *>(vector_field)[(vl - 1) >> 3] >> ((vl - 1) & 0b111)) & 1))
     {
@@ -2078,9 +2082,6 @@ uint8_t vslide1down_vx(void *const vector_field, void *const scalar_field, uint1
         auto const scalar = get_scalar<SignType::Unsigned>(scalar_field, sew, xlen, rs1);
         std::memcpy(static_cast<uint8_t *>(vector_field) + vd_base + ((vl - 1) * sew_bytes), &scalar, sew_bytes);
     }
-
-    // Regular slide down with offset 1
-    slidedown(vector_field, vd, vs2, vlen, sew, instruction_mask_bit, vstart, 1, vl - 1, vlmax);
     return 0;
 }
 
@@ -2097,6 +2098,10 @@ uint8_t vfslide1down_vf(void *const vector_field, void *const float_scalar_field
     auto const sew = decode_sew(vtype);
     auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
 
+    // Regular slide down with offset 1, before the last element is written:
+    // vd may be vs2 (allowed for slide-down), and the slide reads vs2[vl - 1]
+    slidedown(vector_field, vd, vs2, vlen, sew, instruction_mask_bit, vstart, 1, vl - 1, vlmax);
+
     if (!is_masked_instruction(instruction_mask_bit) ||
         !is_masked_element((static_cast<uint8_t *>(vector_field)[(vl - 1) >> 3] >> ((vl - 1) & 0b111)) & 1))
     {
@@ -2106,9 +2111,6 @@ uint8_t vfslide1down_vf(void *const vector_field, void *const float_scalar_field
         auto const scalar = get_float_scalar(float_scalar_field, sew, flen, rs1);
         std::memcpy(static_cast<uint8_t *>(vector_field) + vd_base + ((vl - 1) * sew_bytes), &scalar, sew_bytes);
     }
-
-    // Regular slide down with offset 1
-    slidedown(vector_field, vd, vs2, vlen, sew, instruction_mask_bit, vstart, 1, vl - 1, vlmax);
     return 0;
 }
 
