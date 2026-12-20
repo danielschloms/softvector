@@ -474,6 +474,9 @@ extern "C"
     AVG_VI_OP_DECL(vnclip_wi)
 
 // 13. Vector Floating-Point Instructions
+// All of them return 0, or 1 if SEW is not a floating-point width (16, 32 or 64; for widening and narrowing
+// instructions, 16 or 32): then they write nothing and leave the softfloat state alone, and the caller should raise
+// an illegal instruction exception.
 #define F_VV_OP_DECL(name)                                                                                           \
     uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const masked_instruction_bit,               \
                  uint8_t const vd, uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, \

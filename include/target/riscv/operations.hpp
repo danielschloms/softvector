@@ -709,8 +709,8 @@ inline constexpr uint64_t add_float(uint64_t const lhs, uint64_t const rhs, SewT
         return f64_add(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -729,8 +729,8 @@ inline constexpr uint64_t sub_float(uint64_t const lhs, uint64_t const rhs, SewT
         return f64_sub(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -749,8 +749,8 @@ inline constexpr uint64_t rsub_float(uint64_t const lhs, uint64_t const rhs, Sew
         return f64_sub(f64(rhs), f64(lhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -766,8 +766,8 @@ inline constexpr uint64_t wadd_float(uint64_t const lhs, uint64_t const rhs, Sew
         return f64_add(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -783,8 +783,8 @@ inline constexpr uint64_t wsub_float(uint64_t const lhs, uint64_t const rhs, Sew
         return f64_sub(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -800,8 +800,8 @@ inline constexpr uint64_t wadd_w_float(uint64_t const lhs, uint64_t const rhs, S
         return f64_add(f64(lhs), f32_to_f64(f32(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -817,8 +817,8 @@ inline constexpr uint64_t wsub_w_float(uint64_t const lhs, uint64_t const rhs, S
         return f64_sub(f64(lhs), f32_to_f64(f32(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -838,8 +838,8 @@ inline constexpr uint64_t mul_float(uint64_t const lhs, uint64_t const rhs, SewT
         return f64_mul(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -858,8 +858,8 @@ inline constexpr uint64_t div_float(uint64_t const lhs, uint64_t const rhs, SewT
         return f64_div(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -878,8 +878,8 @@ inline constexpr uint64_t rdiv_float(uint64_t const lhs, uint64_t const rhs, Sew
         return f64_div(f64(rhs), f64(lhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -896,8 +896,8 @@ inline constexpr uint64_t wmul_float(uint64_t const lhs, uint64_t const rhs, Sew
         return f64_mul(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -918,8 +918,8 @@ inline constexpr uint64_t macc_float(uint64_t const lhs, uint64_t const rhs, uin
         return f64_mulAdd(f64(lhs), f64(rhs), f64(accumulator)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -939,8 +939,8 @@ inline constexpr uint64_t nmacc_float(uint64_t const lhs, uint64_t const rhs, ui
         return f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64_neg(f64(accumulator))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -960,8 +960,8 @@ inline constexpr uint64_t msac_float(uint64_t const lhs, uint64_t const rhs, uin
         return f64_mulAdd(f64(lhs), f64(rhs), f64_neg(f64(accumulator))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -981,8 +981,8 @@ inline constexpr uint64_t nmsac_float(uint64_t const lhs, uint64_t const rhs, ui
         return f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64(accumulator)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1002,8 +1002,8 @@ inline constexpr uint64_t madd_float(uint64_t const lhs, uint64_t const rhs, uin
         return f64_mulAdd(f64(accumulator), f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1023,8 +1023,8 @@ inline constexpr uint64_t nmadd_float(uint64_t const lhs, uint64_t const rhs, ui
         return f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64_neg(f64(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1044,8 +1044,8 @@ inline constexpr uint64_t msub_float(uint64_t const lhs, uint64_t const rhs, uin
         return f64_mulAdd(f64(accumulator), f64(lhs), f64_neg(f64(rhs))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1065,8 +1065,8 @@ inline constexpr uint64_t nmsub_float(uint64_t const lhs, uint64_t const rhs, ui
         return f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1084,8 +1084,8 @@ inline constexpr uint64_t wmacc_float(uint64_t const lhs, uint64_t const rhs, ui
         return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64(accumulator)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1102,8 +1102,8 @@ inline constexpr uint64_t wnmacc_float(uint64_t const lhs, uint64_t const rhs, u
         return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64_neg(f64(accumulator))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1120,8 +1120,8 @@ inline constexpr uint64_t wmsac_float(uint64_t const lhs, uint64_t const rhs, ui
         return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64_neg(f64(accumulator))).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1138,8 +1138,8 @@ inline constexpr uint64_t wnmsac_float(uint64_t const lhs, uint64_t const rhs, u
         return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64(accumulator)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1159,8 +1159,8 @@ inline constexpr uint64_t sqrt_float(uint64_t const lhs, SewType const sew)
         return f64_sqrt(f64(lhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1180,8 +1180,8 @@ inline constexpr uint64_t rsqrt7_float(uint64_t const lhs, SewType const sew)
         return f64_rsqrte7(f64(lhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1201,8 +1201,8 @@ inline constexpr uint64_t rec7_float(uint64_t const lhs, SewType const sew)
         return f64_recip7(f64(lhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1222,8 +1222,8 @@ inline constexpr uint64_t min_float(uint64_t const lhs, uint64_t const rhs, SewT
         return f64_min(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1242,8 +1242,8 @@ inline constexpr uint64_t max_float(uint64_t const lhs, uint64_t const rhs, SewT
         return f64_max(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1264,8 +1264,8 @@ inline constexpr uint64_t sgnj_float(uint64_t const lhs, uint64_t const rhs, Sew
         return f64_sgnj(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1284,8 +1284,8 @@ inline constexpr uint64_t sgnjn_float(uint64_t const lhs, uint64_t const rhs, Se
         return f64_sgnjn(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1304,8 +1304,8 @@ inline constexpr uint64_t sgnjx_float(uint64_t const lhs, uint64_t const rhs, Se
         return f64_sgnjx(f64(lhs), f64(rhs)).v;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };
@@ -1323,8 +1323,8 @@ inline constexpr Bit eq_float(uint64_t const lhs, uint64_t const rhs, SewType co
     case 64:
         return f64_eq(f64(lhs), f64(rhs));
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
 };
 
@@ -1339,8 +1339,8 @@ inline constexpr Bit ne_float(uint64_t const lhs, uint64_t const rhs, SewType co
     case 64:
         return !f64_eq(f64(lhs), f64(rhs));
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
 };
 
@@ -1355,8 +1355,8 @@ inline constexpr Bit lt_float(uint64_t const lhs, uint64_t const rhs, SewType co
     case 64:
         return f64_lt(f64(lhs), f64(rhs));
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
 };
 
@@ -1371,8 +1371,8 @@ inline constexpr Bit le_float(uint64_t const lhs, uint64_t const rhs, SewType co
     case 64:
         return f64_le(f64(lhs), f64(rhs));
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
 };
 
@@ -1387,8 +1387,8 @@ inline constexpr Bit gt_float(uint64_t const lhs, uint64_t const rhs, SewType co
     case 64:
         return f64_lt(f64(rhs), f64(lhs));
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
 };
 
@@ -1403,8 +1403,8 @@ inline constexpr Bit ge_float(uint64_t const lhs, uint64_t const rhs, SewType co
     case 64:
         return f64_le(f64(rhs), f64(lhs));
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
 };
 /* End 13.13. */
@@ -1424,8 +1424,8 @@ inline constexpr uint64_t classify_float(uint64_t const lhs, SewType const sew)
         return 0 | f64_classify(f64(lhs));
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
+        break;
     }
     return 0;
 };

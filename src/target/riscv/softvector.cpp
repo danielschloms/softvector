@@ -527,6 +527,22 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
 
 /* --- Public function definitions --- */
 
+// Returned (instead of 0) by the floating-point instructions if they are illegal for the current SEW: nothing is
+// written then, see softvector.h
+constexpr uint8_t illegal_instruction = 1;
+
+// SEWs of the floating-point formats (half, single and double precision)
+inline constexpr auto is_fp_sew(unsigned const sew) -> bool
+{
+    return sew == 16 || sew == 32 || sew == 64;
+}
+
+// SEWs of widening and narrowing floating-point instructions, whose wide format has 2 * SEW bits
+inline constexpr auto is_widening_fp_sew(unsigned const sew) -> bool
+{
+    return sew == 16 || sew == 32;
+}
+
 #define VRED_OP(name, inner_op, sign)                                                                                  \
     uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
                  uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
@@ -549,6 +565,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
                  uint8_t const rounding_mode)                                                                          \
     {                                                                                                                  \
+        if (!is_fp_sew(decode_sew(vtype)))                                                                             \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         reduce_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, \
@@ -561,6 +581,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
                  uint8_t const rounding_mode)                                                                          \
     {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         widening_reduce_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1,     \
@@ -666,6 +690,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
                  uint8_t const rounding_mode)                                                                          \
     {                                                                                                                  \
+        if (!is_fp_sew(decode_sew(vtype)))                                                                             \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         vv_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart,     \
@@ -678,6 +706,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
                  uint8_t const rounding_mode)                                                                          \
     {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         widening_vv_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2,    \
@@ -690,6 +722,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
                  uint8_t const rounding_mode)                                                                          \
     {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         widening_wv_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2,    \
@@ -702,6 +738,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,         \
                  uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t flen, uint8_t rounding_mode) \
     {                                                                                                                \
+        if (!is_fp_sew(decode_sew(vtype)))                                                                           \
+        {                                                                                                            \
+            return illegal_instruction;                                                                              \
+        }                                                                                                            \
         softfloat_exceptionFlags = 0;                                                                                \
         softfloat_roundingMode = rounding_mode;                                                                      \
         vf_dispatch<inner_op>(vector_field, float_scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, vstart,   \
@@ -714,6 +754,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,           \
                  uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t flen, uint8_t rounding_mode)   \
     {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         dispatch_iterate_widening_vf<inner_op>(vector_field, float_scalar_field, vtype, instruction_mask_bit, vd, vs2, \
@@ -726,6 +770,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,           \
                  uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t flen, uint8_t rounding_mode)   \
     {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         dispatch_iterate_widening_wf<inner_op>(vector_field, float_scalar_field, vtype, instruction_mask_bit, vd, vs2, \
@@ -738,6 +786,10 @@ inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16
                  uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,                     \
                  uint8_t const rounding_mode)                                                                          \
     {                                                                                                                  \
+        if (!is_fp_sew(decode_sew(vtype)))                                                                             \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
         softfloat_exceptionFlags = 0;                                                                                  \
         softfloat_roundingMode = rounding_mode;                                                                        \
         dispatch_iterate_v_unary<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2,     \
@@ -1358,6 +1410,10 @@ uint8_t vfmerge_vfm(void *const vector_field, void *const float_scalar_field, ui
                     uint8_t const vs2, uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,
                     uint8_t const flen)
 {
+    if (!is_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     vf_dispatch<merge>(vector_field, float_scalar_field, vtype, 0, vd, vs2, rs1, vstart, vlen, flen, vl);
     return 0;
 }
@@ -1366,6 +1422,10 @@ uint8_t vfmerge_vfm(void *const vector_field, void *const float_scalar_field, ui
 uint8_t vfmv_v_f(void *const vector_field, void *const float_scalar_field, uint16_t const vtype, uint8_t const vd,
                  uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
+    if (!is_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     auto const sew = decode_sew(vtype);
     auto const sew_bytes = sew >> 3;
     auto const scalar = get_float_scalar(float_scalar_field, sew, flen, rs1);
@@ -1416,6 +1476,10 @@ uint8_t vfncvt_rod_f_f_w(void *const vector_field, uint16_t const vtype, uint8_t
                          uint8_t const vd, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
                          uint32_t const vl, [[maybe_unused]] uint8_t const rounding_mode)
 {
+    if (!is_widening_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     softfloat_exceptionFlags = 0;
     softfloat_roundingMode = softfloat_round_odd;
     dispatch_iterate_v_unary<SignType::Unsigned, convert_narrowing_f_f>(vector_field, vtype, instruction_mask_bit, vd,
@@ -1695,18 +1759,21 @@ inline constexpr auto convert_float_from_vec(uint64_t const raw_value, size_t co
         return raw_value;
         break;
     default:
-        // Illegal
-        exit(EXIT_FAILURE);
+        // Unreachable: vfmv_f_s checks SEW first
         break;
     }
 
-    return -1;
+    return raw_value;
 }
 
 uint8_t vfmv_f_s(void *const vector_field, void *const float_scalar_field, uint16_t const vtype, uint8_t const rd,
                  uint8_t const vs2, [[maybe_unused]] uint16_t const vstart, uint32_t const vlen,
                  [[maybe_unused]] uint32_t const vl, uint8_t const flen)
 {
+    if (!is_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     // TODO: does not need vstart or vl
     auto const sew = decode_sew(vtype);
     auto const sew_bytes = sew >> 3;
@@ -1722,6 +1789,10 @@ uint8_t vfmv_f_s(void *const vector_field, void *const float_scalar_field, uint1
 uint8_t vfmv_s_f(void *vector_field, void *float_scalar_field, uint16_t const vtype, uint8_t const vd,
                  uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
+    if (!is_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     if (vstart >= vl)
     {
         return 0;
@@ -1999,6 +2070,10 @@ uint8_t vfslide1up_vf(void *const vector_field, void *const float_scalar_field, 
                       uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                       uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
+    if (!is_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     // No element is written if vstart >= vl
     if (vstart >= vl)
     {
@@ -2055,6 +2130,10 @@ uint8_t vfslide1down_vf(void *const vector_field, void *const float_scalar_field
                         uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                         uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
+    if (!is_fp_sew(decode_sew(vtype)))
+    {
+        return illegal_instruction;
+    }
     // No element is written if vstart >= vl
     if (vstart >= vl)
     {
@@ -2590,11 +2669,9 @@ inline constexpr void vv_iterate(void *const vector_field, uint16_t const vstart
             {
                 if constexpr (Mask == MaskType::Unmasked)
                 {
-                    // Can't static assert false this condition since this is actually instantiated
-                    // Also all masked instructions of this type are just reserved currently, so this case might
-                    // exist in the future anyway
-                    std::printf("Illegal instruction\n");
-                    exit(EXIT_FAILURE);
+                    // Instantiated, but not reachable: the entry points of these instructions (vmerge, vadc,
+                    // vsbc) always pass masked. Write nothing.
+                    return;
                 }
                 auto const mask_data_bit = static_cast<Bit>((vector_elements[i / sew] >> (i % sew)) & 1);
                 vector_elements[vd_base + i] =
@@ -2809,10 +2886,8 @@ inline constexpr void vxi_iterate(void *const vector_field, uint16_t const vstar
             {
                 if constexpr (Mask == MaskType::Unmasked)
                 {
-                    // Can't static assert false this condition since this is actually instantiated
-                    // Also all masked instructions of this type are just reserved currently, so this case might
-                    // exist in the future anyway
-                    std::printf("(Softvector) Illegal instruction\n");
+                    // Instantiated, but not reachable: the entry points of these instructions (vmerge, vadc,
+                    // vsbc) always pass masked. Write nothing.
                     return;
                 }
                 auto const mask_data_bit = static_cast<Bit>((vector_elements[i / sew] >> (i % sew)) & 1);
