@@ -37,7 +37,7 @@
 uint8_t vmv_xs(void *const vector_field, void *const scalar_field, uint16_t const vtype, uint8_t const rd,
                uint8_t const vs2, uint32_t const vlen, [[maybe_unused]] uint32_t const vl, uint8_t const xlen)
 {
-    // TODO: does not need vl
+    // Element 0, whatever vl is (spec 16.1)
     auto const sew = decode_sew(vtype);
     auto const sew_bytes = sew >> 3;
     auto const xlen_bytes = xlen >> 3;
@@ -74,7 +74,7 @@ uint8_t vfmv_f_s(void *const vector_field, void *const float_scalar_field, uint1
     {
         return illegal_instruction;
     }
-    // TODO: does not need vstart or vl
+    // Element 0, whatever vstart and vl are (spec 16.2)
     auto const sew = decode_sew(vtype);
     auto const sew_bytes = sew >> 3;
     auto const rd_base = rd * (flen >> 3);

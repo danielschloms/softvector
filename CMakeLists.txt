@@ -33,6 +33,9 @@ OPTION(SOFTVECTOR_BUNDLED_SOFTFLOAT "Build and link the bundled (spike) softfloa
 SET(SOFTVECTOR_SOFTFLOAT_TARGET "" CACHE STRING "softfloat target, if SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF")
 SET(SOFTVECTOR_SOFTFLOAT_EXT_HEADER "" CACHE STRING "Header declaring the spike softfloat extensions, if SOFTVECTOR_BUNDLED_SOFTFLOAT is OFF")
 
+# Sanitizers for the library and everything linking it (the tests), e.g. "address,undefined"
+SET(SOFTVECTOR_SANITIZE "" CACHE STRING "Build with -fsanitize=<value>, e.g. address,undefined")
+
 ########### softvector lib ############
 
 IF(WIN32)
@@ -58,6 +61,12 @@ ADD_LIBRARY(${PROJECT_NAME} ${SOFTVECTOR_LIBRARY_TYPE}
     src/target/${TARGET_PLATFORM_NAME}/arithmetic/softfloat-extension.cpp
     ${TARGET_SRCS}
 )
+
+IF(SOFTVECTOR_SANITIZE)
+    TARGET_COMPILE_OPTIONS(${PROJECT_NAME} PUBLIC -fsanitize=${SOFTVECTOR_SANITIZE} -fno-sanitize-recover=all
+                           -fno-omit-frame-pointer)
+    TARGET_LINK_OPTIONS(${PROJECT_NAME} PUBLIC -fsanitize=${SOFTVECTOR_SANITIZE})
+ENDIF()
 
 # SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -fstrict-aliasing -Werror")
 SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -Ofast")
@@ -120,60 +129,38 @@ IF(SOFTVECTOR_BUILD_DOC)
 ENDIF()
 ########### TESTING #################
 
-ENABLE_TESTING()
-SET(TEST_BUILD OFF CACHE STRING "Include Tests in build")
-IF(CMAKE_TESTING_ENABLED AND TEST_BUILD)
-    FIND_PACKAGE(GTEST QUIET)
-    IF(NOT GTEST_FOUND)
-        INCLUDE(FetchContent)
-        SET(FETCHCONTENT_QUIET FALSE)
-        FetchContent_Declare(gtest_srcs
-            GIT_REPOSITORY https://github.com/google/googletest.git
-            GIT_PROGRESS TRUE
-            GIT_TAG main
-        )
-        IF(NOT gtest_srcs_POPULATED)
-            FetchContent_Populate(gtest_srcs)
-            FetchContent_GetProperties(gtest_srcs)
-            SET(GTEST_LOCATION ${gtest_srcs_SOURCE_DIR})
-            SET(INSTALL_GTEST OFF CACHE PATH "Do not install GTEST - build gtest locally.")
-            ADD_SUBDIRECTORY(${GTEST_LOCATION} gtest-build)
-        ENDIF()
-    ENDIF()
-    ADD_EXECUTABLE(${PROJECT_NAME}-test
-        test/target/${TARGET_PLATFORM_NAME}/${TARGET_NAME}/unit_test.cpp
+# softvector-test checks every instruction of the C interface against a reference model written from the
+# specification, over random configurations and operands (test/target/riscv/vector). Run it with ctest, one test per
+# chapter, or directly: softvector-test [--seed N] [--iterations N] [suite ...].
+OPTION(SOFTVECTOR_BUILD_TESTS "Build the tests (ctest)" OFF)
+IF(SOFTVECTOR_BUILD_TESTS)
+    ENABLE_TESTING()
+    SET(SOFTVECTOR_TEST_DIR test/target/${TARGET_PLATFORM_NAME}/vector)
+    ADD_EXECUTABLE(softvector-test
+        ${SOFTVECTOR_TEST_DIR}/harness.cpp
+        ${SOFTVECTOR_TEST_DIR}/vtype.cpp
+        ${SOFTVECTOR_TEST_DIR}/integer.cpp
+        ${SOFTVECTOR_TEST_DIR}/fixed_point.cpp
+        ${SOFTVECTOR_TEST_DIR}/floating_point.cpp
+        ${SOFTVECTOR_TEST_DIR}/reduction.cpp
+        ${SOFTVECTOR_TEST_DIR}/mask.cpp
+        ${SOFTVECTOR_TEST_DIR}/permutation.cpp
+        ${SOFTVECTOR_TEST_DIR}/load_store.cpp
     )
-    TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME}-test PRIVATE
-        include/target/${TARGET_PLATFORM_NAME}
-        include/target/${TARGET_PLATFORM_NAME}/${TARGET_NAME}
-    )
-    IF(NOT GTEST_FOUND)
-        TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME}-test PRIVATE
-            ${GTEST_LOCATION}/
-            ${GTEST_LOCATION}/googletest/include
+    TARGET_LINK_LIBRARIES(softvector-test PRIVATE ${PROJECT_NAME})
+    IF(NOT SOFTVECTOR_BUNDLED_SOFTFLOAT)
+        TARGET_COMPILE_DEFINITIONS(softvector-test PRIVATE
+            SOFTVECTOR_SOFTFLOAT_EXT_HEADER="${SOFTVECTOR_SOFTFLOAT_EXT_HEADER}"
         )
-        TARGET_LINK_LIBRARIES(${PROJECT_NAME}-test PUBLIC gtest)
-    ELSE()
-        TARGET_INCLUDE_DIRECTORIES(${PROJECT_NAME}-test PRIVATE
-            ${GTEST_INCLUDE_DIR}/
-        )
-        TARGET_LINK_LIBRARIES(${PROJECT_NAME}-test GTest::GTest)
     ENDIF()
+    FOREACH(suite vtype integer fixed_point floating_point reduction mask permutation load_store)
+        ADD_TEST(NAME softvector.${suite} COMMAND softvector-test ${suite})
+    ENDFOREACH()
 
-    TARGET_LINK_LIBRARIES(${PROJECT_NAME}-test PUBLIC ${PROJECT_NAME})
-
-	ADD_TEST(NAME unit_test
-		COMMAND ${PROJECT_NAME}-test --golden "${CMAKE_CURRENT_SOURCE_DIR}/test/target/${TARGET_PLATFORM_NAME}/golden/" --log "${CMAKE_BINARY_DIR}/log/"
-		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-	)
-
-	# Add manual matrix test for now
-	ADD_EXECUTABLE(matrix-test test/target/${TARGET_PLATFORM_NAME}/${TARGET_NAME}/matrix_test.cpp)
-	TARGET_INCLUDE_DIRECTORIES(matrix-test PRIVATE
-		include/target/${TARGET_PLATFORM_NAME}
-		include/target/${TARGET_PLATFORM_NAME}/${TARGET_NAME}
-	)
-	TARGET_LINK_LIBRARIES(matrix-test PUBLIC ${PROJECT_NAME})
+    # The matrix extension (softmatrix.cpp)
+    ADD_EXECUTABLE(matrix-test test/target/${TARGET_PLATFORM_NAME}/matrix/matrix_test.cpp)
+    TARGET_LINK_LIBRARIES(matrix-test PRIVATE ${PROJECT_NAME})
+    ADD_TEST(NAME softvector.matrix COMMAND matrix-test)
 ENDIF()
 
 ########### BENCHMARKS #################
