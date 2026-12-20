@@ -247,59 +247,6 @@ struct ExtTypes<64, SignType::Unsigned, 8>
     using dest_type = uint64_t;
 };
 
-union PointerPunner
-{
-    void *const field;
-    uint8_t *const u8;
-    uint16_t *const u16;
-    uint32_t *const u32;
-    uint64_t *const u64;
-    int8_t *const i8;
-    int16_t *const i16;
-    int32_t *const i32;
-    int64_t *const i64;
-    template <typename T>
-    T *const get()
-    {
-        if constexpr (std::is_same_v<T, uint8_t>)
-        {
-            return u8;
-        }
-        else if constexpr (std::is_same_v<T, uint16_t>)
-        {
-            return u16;
-        }
-        else if constexpr (std::is_same_v<T, uint32_t>)
-        {
-            return u32;
-        }
-        else if constexpr (std::is_same_v<T, uint64_t>)
-        {
-            return u64;
-        }
-        else if constexpr (std::is_same_v<T, int8_t>)
-        {
-            return i8;
-        }
-        else if constexpr (std::is_same_v<T, int16_t>)
-        {
-            return i16;
-        }
-        else if constexpr (std::is_same_v<T, int32_t>)
-        {
-            return i32;
-        }
-        else if constexpr (std::is_same_v<T, int64_t>)
-        {
-            return i64;
-        }
-        else
-        {
-            static_assert(false, "Illegal Type");
-        }
-    }
-};
-
 /* --- Private globals --- */
 
 constexpr auto sew_8 = 8;
@@ -1080,6 +1027,11 @@ VI_OP_MASKED_ONLY(vmerge_vi, merge, SignType::Unsigned, ImmExtensionType::SignEx
 uint8_t vmv_vv(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs1,
                uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
 {
+    // No element is written if vstart >= vl
+    if (vstart >= vl)
+    {
+        return 0;
+    }
     auto const sew_bytes = decode_sew(vtype) >> 3;
 
     // Always unmasked, so we can just memcopy all the data
@@ -1089,8 +1041,8 @@ uint8_t vmv_vv(void *const vector_field, uint16_t const vtype, uint8_t const vd,
     auto *const vd_ptr = vector_elements + (vd * (vlen >> 3)) + (vstart * sew_bytes);
     auto *const vs1_ptr = vector_elements + (vs1 * (vlen >> 3)) + (vstart * sew_bytes);
 
-    // TODO: is memcpy always correct?
-    std::memcpy(vd_ptr, vs1_ptr, (vl - vstart) * sew_bytes);
+    // memmove: vd may be vs1
+    std::memmove(vd_ptr, vs1_ptr, (vl - vstart) * sew_bytes);
     return 0;
 }
 
@@ -1810,6 +1762,10 @@ constexpr void slideup(void *const vector_field, unsigned const vd, unsigned con
                        unsigned const offset, unsigned const vl)
 {
     auto const start = std::max(vstart, offset);
+    if (start >= vl)
+    {
+        return;
+    }
 
     if (is_masked_instruction(instruction_mask_bit))
     {
@@ -2015,15 +1971,17 @@ uint8_t vslide1up_vx(void *const vector_field, void *const scalar_field, uint16_
                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                      uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)
 {
-    if (vl == 0)
+    // No element is written if vstart >= vl
+    if (vstart >= vl)
     {
         return 0;
     }
     auto const sew = decode_sew(vtype);
 
-    if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(static_cast<uint8_t *>(vector_field)[0] & 1))
+    if ((vstart == 0) && (!is_masked_instruction(instruction_mask_bit) ||
+                          !is_masked_element(static_cast<uint8_t *>(vector_field)[0] & 1)))
     {
-        // If first element is active, copy scalar to it
+        // If first element is active (and not before vstart), copy scalar to it
         auto const vd_base = vd * (vlen >> 3);
         auto const scalar = get_scalar<SignType::Unsigned>(scalar_field, sew, xlen, rs1);
         std::memcpy(static_cast<uint8_t *>(vector_field) + vd_base, &scalar, sew >> 3);
@@ -2039,15 +1997,17 @@ uint8_t vfslide1up_vf(void *const vector_field, void *const float_scalar_field, 
                       uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                       uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
-    if (vl == 0)
+    // No element is written if vstart >= vl
+    if (vstart >= vl)
     {
         return 0;
     }
     auto const sew = decode_sew(vtype);
 
-    if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(static_cast<uint8_t *>(vector_field)[0] & 1))
+    if ((vstart == 0) && (!is_masked_instruction(instruction_mask_bit) ||
+                          !is_masked_element(static_cast<uint8_t *>(vector_field)[0] & 1)))
     {
-        // If first element is active, copy float scalar to it
+        // If first element is active (and not before vstart), copy float scalar to it
         auto const vd_base = vd * (vlen >> 3);
         auto const scalar = get_float_scalar(float_scalar_field, sew, flen, rs1);
         std::memcpy(static_cast<uint8_t *>(vector_field) + vd_base, &scalar, sew >> 3);
@@ -2063,7 +2023,8 @@ uint8_t vslide1down_vx(void *const vector_field, void *const scalar_field, uint1
                        uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                        uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)
 {
-    if (vl == 0)
+    // No element is written if vstart >= vl
+    if (vstart >= vl)
     {
         return 0;
     }
@@ -2092,7 +2053,8 @@ uint8_t vfslide1down_vf(void *const vector_field, void *const float_scalar_field
                         uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                         uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
-    if (vl == 0)
+    // No element is written if vstart >= vl
+    if (vstart >= vl)
     {
         return 0;
     }
@@ -2301,19 +2263,22 @@ uint8_t vcompress_vm(void *const vector_field, uint16_t const vtype, uint8_t con
 }
 
 // 16.6. Whole Vector Register Move */
-uint8_t vmvr_v(void *const vector_field, [[maybe_unused]] uint16_t const vtype, uint8_t const vd, uint8_t const vs2,
-               uint8_t const imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
+uint8_t vmvr_v(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs2, uint8_t const imm,
+               uint16_t const vstart, uint32_t const vlen, [[maybe_unused]] uint32_t const vl)
 {
-    if (vl < vstart)
+    // The element count is evl = NREG * VLEN / SEW, not vl (spec 16.6). Elements before vstart are kept.
+    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
+    auto const n_bytes = (imm + 1U) * (vlen >> 3);
+    auto const start_bytes = static_cast<size_t>(vstart) * (decode_sew(vtype) >> 3);
+    if (start_bytes >= n_bytes)
     {
         return 0;
     }
-    auto *const vector_elements = PointerPunner{ .field = vector_field }.u8;
-    auto const n_registers = imm + 1;
-    auto const vlen_bytes = vlen >> 3;
-    auto const vd_base = vd * vlen_bytes;
-    auto const vs2_base = vs2 * vlen_bytes;
-    std::memcpy(vector_elements + vd_base, vector_elements + vs2_base, n_registers * vlen_bytes);
+    auto const vd_base = vd * (vlen >> 3);
+    auto const vs2_base = vs2 * (vlen >> 3);
+    // memmove: vd may be vs2
+    std::memmove(vector_elements + vd_base + start_bytes, vector_elements + vs2_base + start_bytes,
+                 n_bytes - start_bytes);
     return 0;
 }
 
