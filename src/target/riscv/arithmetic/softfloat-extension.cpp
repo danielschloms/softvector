@@ -87,7 +87,7 @@ float64_t box_f32(float32_t x)
 
 float16_t check_and_unbox_f16(float64_t x)
 {
-    if (is_boxed_f32(x))
+    if (is_boxed_f16(x))
         return unbox_f16(x);
     else
         return f16_defaultNaN;
@@ -636,47 +636,6 @@ int_fast16_t f32_to_i16(float32_t a, uint_fast8_t roundingMode, bool exact)
     }
 }
 
-int_fast32_t f64_to_i32(float64_t a, uint_fast8_t roundingMode, bool exact)
-{
-    union ui64_f64 uA;
-    uint_fast64_t uiA;
-    bool sign;
-    int_fast16_t exp;
-    uint_fast64_t sig;
-    int_fast16_t shiftDist;
-
-    /*------------------------------------------------------------------------
-     *------------------------------------------------------------------------*/
-    uA.f = a;
-    uiA = uA.ui;
-    sign = signF64UI(uiA);
-    exp = expF64UI(uiA);
-    sig = fracF64UI(uiA);
-    /*------------------------------------------------------------------------
-     *------------------------------------------------------------------------*/
-#if (i32_fromNaN != i32_fromPosOverflow) || (i32_fromNaN != i32_fromNegOverflow)
-    if ((exp == 0x7FF) && sig)
-    {
-#if (i32_fromNaN == i32_fromPosOverflow)
-        sign = 0;
-#elif (i32_fromNaN == i32_fromNegOverflow)
-        sign = 1;
-#else
-        softfloat_raiseFlags(softfloat_flag_invalid);
-        return i32_fromNaN;
-#endif
-    }
-#endif
-    /*------------------------------------------------------------------------
-     *------------------------------------------------------------------------*/
-    if (exp)
-        sig |= UINT64_C(0x0010000000000000);
-    shiftDist = 0x427 - exp;
-    if (0 < shiftDist)
-        sig = softfloat_shiftRightJam64(sig, shiftDist);
-    return softfloat_roundToI32(sign, sig, roundingMode, exact);
-}
-
 uint_fast8_t f16_to_ui8(float16_t a, uint_fast8_t roundingMode, bool exact)
 {
     uint_fast8_t old_flags = softfloat_exceptionFlags;
@@ -709,47 +668,6 @@ uint_fast16_t f32_to_ui16(float32_t a, uint_fast8_t roundingMode, bool exact)
     {
         return sig32;
     }
-}
-
-uint_fast32_t f64_to_ui32(float64_t a, uint_fast8_t roundingMode, bool exact)
-{
-    union ui64_f64 uA;
-    uint_fast64_t uiA;
-    bool sign;
-    int_fast16_t exp;
-    uint_fast64_t sig;
-    int_fast16_t shiftDist;
-
-    /*------------------------------------------------------------------------
-     *------------------------------------------------------------------------*/
-    uA.f = a;
-    uiA = uA.ui;
-    sign = signF64UI(uiA);
-    exp = expF64UI(uiA);
-    sig = fracF64UI(uiA);
-    /*------------------------------------------------------------------------
-     *------------------------------------------------------------------------*/
-#if (ui32_fromNaN != ui32_fromPosOverflow) || (ui32_fromNaN != ui32_fromNegOverflow)
-    if ((exp == 0x7FF) && sig)
-    {
-#if (ui32_fromNaN == ui32_fromPosOverflow)
-        sign = 0;
-#elif (ui32_fromNaN == ui32_fromNegOverflow)
-        sign = 1;
-#else
-        softfloat_raiseFlags(softfloat_flag_invalid);
-        return ui32_fromNaN;
-#endif
-    }
-#endif
-    /*------------------------------------------------------------------------
-     *------------------------------------------------------------------------*/
-    if (exp)
-        sig |= UINT64_C(0x0010000000000000);
-    shiftDist = 0x427 - exp;
-    if (0 < shiftDist)
-        sig = softfloat_shiftRightJam64(sig, shiftDist);
-    return softfloat_roundToUI32(sign, sig, roundingMode, exact);
 }
 
 int_fast16_t f16_to_i16(float16_t a, uint_fast8_t roundingMode, bool exact)

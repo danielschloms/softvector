@@ -1744,26 +1744,21 @@ uint8_t vmv_sx(void *const vector_field, void *const scalar_field, uint16_t cons
 }
 
 // 16.2. Floating-Point Scalar Move Instructions
-inline constexpr auto convert_float_from_vec(uint64_t const raw_value, size_t const sew, size_t const flen) -> uint64_t
+// NaN-boxing (spec 13.2): a value narrower than FLEN is stored in an f register with the upper FLEN - SEW bits set to
+// ones; a register whose upper bits are not all ones reads as the canonical NaN of SEW
+inline constexpr auto nan_box(uint64_t const value, unsigned const sew, unsigned const flen) -> uint64_t
 {
-    // Currently no complete checking for illegal values
-    switch (sew)
-    {
-    case 16:
-        return (flen == 32) ? f16_to_f32(f16(raw_value)).v : box_f16(f16(raw_value)).v;
-        break;
-    case 32:
-        return (flen == 32) ? raw_value : box_f32(f32(raw_value)).v;
-        break;
-    case 64:
-        return raw_value;
-        break;
-    default:
-        // Unreachable: vfmv_f_s checks SEW first
-        break;
-    }
+    return (value & get_n_bit_mask(sew)) | (get_n_bit_mask(flen) & ~get_n_bit_mask(sew));
+}
 
-    return raw_value;
+inline constexpr auto nan_unbox(uint64_t const register_value, unsigned const sew, unsigned const flen) -> uint64_t
+{
+    auto const box = get_n_bit_mask(flen) & ~get_n_bit_mask(sew);
+    if ((register_value & box) == box)
+    {
+        return register_value & get_n_bit_mask(sew);
+    }
+    return sew == 16 ? f16_defaultNaN.v : f32_defaultNaN.v;
 }
 
 uint8_t vfmv_f_s(void *const vector_field, void *const float_scalar_field, uint16_t const vtype, uint8_t const rd,
@@ -1781,8 +1776,8 @@ uint8_t vfmv_f_s(void *const vector_field, void *const float_scalar_field, uint1
     auto const vs2_base = vs2 * (vlen >> 3);
     uint64_t raw_value = 0;
     std::memcpy(&raw_value, static_cast<uint8_t *>(vector_field) + vs2_base, sew_bytes);
-    auto const converted_value = convert_float_from_vec(raw_value, sew, flen);
-    std::memcpy(static_cast<uint8_t *>(float_scalar_field) + rd_base, &converted_value, flen >> 3);
+    auto const boxed_value = nan_box(raw_value, sew, flen);
+    std::memcpy(static_cast<uint8_t *>(float_scalar_field) + rd_base, &boxed_value, flen >> 3);
     return 0;
 }
 
@@ -2431,7 +2426,6 @@ inline constexpr uint64_t get_float_scalar(void *const float_scalar_field, unsig
                                            unsigned const rs1)
 {
     uint64_t scalar = 0;
-    // uint64_t const sew_mask = (1_u64 << sew) - 1;
     switch (flen)
     {
     case 32:
@@ -2445,22 +2439,7 @@ inline constexpr uint64_t get_float_scalar(void *const float_scalar_field, unsig
         break;
     }
 
-    if (flen > sew)
-    {
-        switch (sew)
-        {
-        case 16:
-            scalar = check_and_unbox_f16(f64(scalar)).v;
-            break;
-        case 32:
-            scalar = check_and_unbox_f32(f64(scalar)).v;
-            break;
-        default:
-            // Illegal
-            break;
-        }
-    }
-    return scalar;
+    return nan_unbox(scalar, sew, flen);
 }
 
 inline constexpr auto decode_sew(uint32_t const vtype) -> unsigned

@@ -118,13 +118,9 @@ float64_t f64_sgnjx(float64_t f1, float64_t f2);
 
 // int_fast16_t f32_to_i16(float32_t a, uint_fast8_t roundingMode, bool exact);
 
-// int_fast32_t f64_to_i32(float64_t a, uint_fast8_t roundingMode, bool exact);
-
 // uint_fast8_t f16_to_ui8(float16_t a, uint_fast8_t roundingMode, bool exact);
 
 // uint_fast16_t f32_to_ui16(float32_t a, uint_fast8_t roundingMode, bool exact);
-
-// uint_fast32_t f64_to_ui32(float64_t a, uint_fast8_t roundingMode, bool exact);
 
 // int_fast16_t f16_to_i16(float16_t a, uint_fast8_t roundingMode, bool exact);
 
