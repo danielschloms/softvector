@@ -473,6 +473,194 @@ inline constexpr auto xnor_mask = [](bool const lhs, bool const rhs, OpContext &
 // --- 13. Vector Floating-Point Instructions ---
 // T is the unsigned integer type of the SEW bits (uint16_t, uint32_t, uint64_t for f16, f32, f64).
 
+// softfloat as one overload set over the formats float16_t, float32_t and float64_t: sf::add instead of f16_add,
+// f32_add and f64_add
+namespace sf
+{
+template <unsigned Bits>
+struct FloatTypes;
+template <>
+struct FloatTypes<16>
+{
+    using type = float16_t;
+};
+template <>
+struct FloatTypes<32>
+{
+    using type = float32_t;
+};
+template <>
+struct FloatTypes<64>
+{
+    using type = float64_t;
+};
+
+// The format of the given width
+template <unsigned Bits>
+using Float = typename FloatTypes<Bits>::type;
+
+template <typename F>
+concept Format = std::is_same_v<F, float16_t> || std::is_same_v<F, float32_t> || std::is_same_v<F, float64_t>;
+
+template <Format F>
+using bits_t = decltype(F::v);
+
+template <Format F>
+inline constexpr auto sign_bit = static_cast<bits_t<F>>(bits_t<F>{ 1 } << (bits_of<bits_t<F>> - 1));
+
+// Sign operations are bit operations, the same for every format
+template <Format F>
+inline constexpr auto neg(F const x) -> F
+{
+    return { static_cast<bits_t<F>>(x.v ^ sign_bit<F>) };
+}
+
+template <Format F>
+inline constexpr auto sgnj(F const magnitude, F const sign) -> F
+{
+    return { static_cast<bits_t<F>>((magnitude.v & ~sign_bit<F>) | (sign.v & sign_bit<F>)) };
+}
+
+template <Format F>
+inline constexpr auto sgnjn(F const magnitude, F const sign) -> F
+{
+    return { static_cast<bits_t<F>>((magnitude.v & ~sign_bit<F>) | (~sign.v & sign_bit<F>)) };
+}
+
+template <Format F>
+inline constexpr auto sgnjx(F const magnitude, F const sign) -> F
+{
+    return { static_cast<bits_t<F>>(magnitude.v ^ (sign.v & sign_bit<F>)) };
+}
+
+// The arithmetic of format N
+#define SOFTVECTOR_SF_FORMAT(N)                                                                           \
+    inline auto add(float##N##_t const a, float##N##_t const b) -> float##N##_t                           \
+    {                                                                                                     \
+        return f##N##_add(a, b);                                                                          \
+    }                                                                                                     \
+    inline auto sub(float##N##_t const a, float##N##_t const b) -> float##N##_t                           \
+    {                                                                                                     \
+        return f##N##_sub(a, b);                                                                          \
+    }                                                                                                     \
+    inline auto mul(float##N##_t const a, float##N##_t const b) -> float##N##_t                           \
+    {                                                                                                     \
+        return f##N##_mul(a, b);                                                                          \
+    }                                                                                                     \
+    inline auto div(float##N##_t const a, float##N##_t const b) -> float##N##_t                           \
+    {                                                                                                     \
+        return f##N##_div(a, b);                                                                          \
+    }                                                                                                     \
+    inline auto min(float##N##_t const a, float##N##_t const b) -> float##N##_t                           \
+    {                                                                                                     \
+        return f##N##_min(a, b);                                                                          \
+    }                                                                                                     \
+    inline auto max(float##N##_t const a, float##N##_t const b) -> float##N##_t                           \
+    {                                                                                                     \
+        return f##N##_max(a, b);                                                                          \
+    }                                                                                                     \
+    inline auto mul_add(float##N##_t const a, float##N##_t const b, float##N##_t const c) -> float##N##_t \
+    {                                                                                                     \
+        return f##N##_mulAdd(a, b, c);                                                                    \
+    }                                                                                                     \
+    inline auto sqrt(float##N##_t const a) -> float##N##_t                                                \
+    {                                                                                                     \
+        return f##N##_sqrt(a);                                                                            \
+    }                                                                                                     \
+    inline auto rsqrte7(float##N##_t const a) -> float##N##_t                                             \
+    {                                                                                                     \
+        return f##N##_rsqrte7(a);                                                                         \
+    }                                                                                                     \
+    inline auto recip7(float##N##_t const a) -> float##N##_t                                              \
+    {                                                                                                     \
+        return f##N##_recip7(a);                                                                          \
+    }                                                                                                     \
+    inline auto classify(float##N##_t const a) -> uint_fast16_t                                           \
+    {                                                                                                     \
+        return f##N##_classify(a);                                                                        \
+    }                                                                                                     \
+    inline auto eq(float##N##_t const a, float##N##_t const b) -> bool                                    \
+    {                                                                                                     \
+        return f##N##_eq(a, b);                                                                           \
+    }                                                                                                     \
+    inline auto lt(float##N##_t const a, float##N##_t const b) -> bool                                    \
+    {                                                                                                     \
+        return f##N##_lt(a, b);                                                                           \
+    }                                                                                                     \
+    inline auto le(float##N##_t const a, float##N##_t const b) -> bool                                    \
+    {                                                                                                     \
+        return f##N##_le(a, b);                                                                           \
+    }
+
+SOFTVECTOR_SF_FORMAT(16)
+SOFTVECTOR_SF_FORMAT(32)
+SOFTVECTOR_SF_FORMAT(64)
+#undef SOFTVECTOR_SF_FORMAT
+
+// To the format of twice (half) the width
+inline auto widen(float16_t const a) -> float32_t
+{
+    return f16_to_f32(a);
+}
+inline auto widen(float32_t const a) -> float64_t
+{
+    return f32_to_f64(a);
+}
+inline auto narrow(float32_t const a) -> float16_t
+{
+    return f32_to_f16(a);
+}
+inline auto narrow(float64_t const a) -> float32_t
+{
+    return f64_to_f32(a);
+}
+
+// Format to the integer type Int (saturating, raises inexact), and integer to the format of width Bits
+template <typename Int, Format F>
+auto to_int(F value, uint_fast8_t rounding_mode) -> Int;
+template <unsigned Bits, typename Int>
+auto to_float(Int value) -> Float<Bits>;
+
+// Format N and M bit integers; softfloat converts integers of I = max(32, M) bits to a format
+#define SOFTVECTOR_SF_CONVERT(N, M, I)                                                                         \
+    template <>                                                                                                \
+    inline auto to_int<uint##M##_t>(float##N##_t const value, uint_fast8_t const rounding_mode) -> uint##M##_t \
+    {                                                                                                          \
+        return static_cast<uint##M##_t>(f##N##_to_ui##M(value, rounding_mode, true));                          \
+    }                                                                                                          \
+    template <>                                                                                                \
+    inline auto to_int<int##M##_t>(float##N##_t const value, uint_fast8_t const rounding_mode) -> int##M##_t   \
+    {                                                                                                          \
+        return static_cast<int##M##_t>(f##N##_to_i##M(value, rounding_mode, true));                            \
+    }                                                                                                          \
+    template <>                                                                                                \
+    inline auto to_float<N>(uint##M##_t const value) -> float##N##_t                                           \
+    {                                                                                                          \
+        return ui##I##_to_f##N(value);                                                                         \
+    }                                                                                                          \
+    template <>                                                                                                \
+    inline auto to_float<N>(int##M##_t const value) -> float##N##_t                                            \
+    {                                                                                                          \
+        return i##I##_to_f##N(value);                                                                          \
+    }
+
+SOFTVECTOR_SF_CONVERT(16, 16, 32)
+SOFTVECTOR_SF_CONVERT(16, 32, 32)
+SOFTVECTOR_SF_CONVERT(32, 16, 32)
+SOFTVECTOR_SF_CONVERT(32, 32, 32)
+SOFTVECTOR_SF_CONVERT(32, 64, 64)
+SOFTVECTOR_SF_CONVERT(64, 32, 32)
+SOFTVECTOR_SF_CONVERT(64, 64, 64)
+#undef SOFTVECTOR_SF_CONVERT
+} // namespace sf
+
+// The SEW bits of an element as their format
+template <typename T>
+inline constexpr auto as_float(T const bits) -> sf::Float<bits_of<T>>
+{
+    return { static_cast<uint_t<bits_of<T>>>(bits) };
+}
+
 /*
 ============================================================================================================
 The following code is copied from or heavily inspired by https://github.com/ics-jku/riscv-vp-plusplus
@@ -481,935 +669,195 @@ Copyright (c) 2017-2018 Group of Computer Architecture, University of Bremen <ri
 Copyright (c) 2022-2023 Intitute for Complex Systems, Johannes Kepler University Linz <ics-office@jku.at>
 ============================================================================================================
 */
+
+// 13.2. Single-width add and subtract
 inline constexpr auto add_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_add(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_add(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_add(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::add(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto sub_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_sub(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_sub(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_sub(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::sub(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto rsub_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_sub(f16(rhs), f16(lhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_sub(f32(rhs), f32(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_sub(f64(rhs), f64(lhs)).v);
-    }
-};
+{ return sf::sub(as_float(rhs), as_float(lhs)).v; };
 
+// 13.3. Widening add and subtract: lhs is 2 * SEW wide in the .w forms
 inline constexpr auto wadd_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f32_add(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f64_add(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v);
-    }
-};
+{ return sf::add(sf::widen(as_float(lhs)), sf::widen(as_float(rhs))).v; };
 
 inline constexpr auto wsub_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f32_sub(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f64_sub(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v);
-    }
-};
+{ return sf::sub(sf::widen(as_float(lhs)), sf::widen(as_float(rhs))).v; };
 
 inline constexpr auto wadd_w_float = []<typename T>(wider_t<T> const lhs, T const rhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f32_add(f32(lhs), f16_to_f32(f16(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f64_add(f64(lhs), f32_to_f64(f32(rhs))).v);
-    }
-};
+{ return sf::add(as_float(lhs), sf::widen(as_float(rhs))).v; };
 
 inline constexpr auto wsub_w_float = []<typename T>(wider_t<T> const lhs, T const rhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f32_sub(f32(lhs), f16_to_f32(f16(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f64_sub(f64(lhs), f32_to_f64(f32(rhs))).v);
-    }
-};
+{ return sf::sub(as_float(lhs), sf::widen(as_float(rhs))).v; };
 
-/* 13.4. Vector Single-Width Floating-Point Multiply/Divide Instructions */
+// 13.4. Single-width multiply and divide
 inline constexpr auto mul_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mul(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mul(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mul(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::mul(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto div_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_div(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_div(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_div(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::div(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto rdiv_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_div(f16(rhs), f16(lhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_div(f32(rhs), f32(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_div(f64(rhs), f64(lhs)).v);
-    }
-};
+{ return sf::div(as_float(rhs), as_float(lhs)).v; };
 
-/* 13.5. Vector Widening Floating-Point Multiply */
+// 13.5. Widening multiply
 inline constexpr auto wmul_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f32_mul(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f64_mul(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v);
-    }
-};
+{ return sf::mul(sf::widen(as_float(lhs)), sf::widen(as_float(rhs))).v; };
 
-/* 13.6. Vector Single-Width Floating-Point Fused Multiply-Add Instructions */
+// 13.6. Single-width fused multiply-add: the *acc/*sac forms multiply lhs and rhs and add vd, the *add/*sub forms
+// multiply vd and lhs and add rhs
 inline constexpr auto macc_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(lhs), f16(rhs), f16(accumulator)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(lhs), f32(rhs), f32(accumulator)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(lhs), f64(rhs), f64(accumulator)).v);
-    }
-};
+{ return sf::mul_add(as_float(lhs), as_float(rhs), as_float(accumulator)).v; };
 
 inline constexpr auto nmacc_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(lhs), f16_neg(f16(rhs)), f16_neg(f16(accumulator))).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(lhs), f32_neg(f32(rhs)), f32_neg(f32(accumulator))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64_neg(f64(accumulator))).v);
-    }
-};
+{ return sf::mul_add(as_float(lhs), sf::neg(as_float(rhs)), sf::neg(as_float(accumulator))).v; };
 
 inline constexpr auto msac_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(lhs), f16(rhs), f16_neg(f16(accumulator))).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(lhs), f32(rhs), f32_neg(f32(accumulator))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(lhs), f64(rhs), f64_neg(f64(accumulator))).v);
-    }
-};
+{ return sf::mul_add(as_float(lhs), as_float(rhs), sf::neg(as_float(accumulator))).v; };
 
 inline constexpr auto nmsac_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(lhs), f16_neg(f16(rhs)), f16(accumulator)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(lhs), f32_neg(f32(rhs)), f32(accumulator)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64(accumulator)).v);
-    }
-};
+{ return sf::mul_add(as_float(lhs), sf::neg(as_float(rhs)), as_float(accumulator)).v; };
 
 inline constexpr auto madd_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(accumulator), f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(accumulator), f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(accumulator), f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::mul_add(as_float(accumulator), as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto nmadd_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(accumulator), f16_neg(f16(lhs)), f16_neg(f16(rhs))).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(accumulator), f32_neg(f32(lhs)), f32_neg(f32(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64_neg(f64(rhs))).v);
-    }
-};
+{ return sf::mul_add(as_float(accumulator), sf::neg(as_float(lhs)), sf::neg(as_float(rhs))).v; };
 
 inline constexpr auto msub_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(accumulator), f16(lhs), f16_neg(f16(rhs))).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(accumulator), f32(lhs), f32_neg(f32(rhs))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(accumulator), f64(lhs), f64_neg(f64(rhs))).v);
-    }
-};
+{ return sf::mul_add(as_float(accumulator), as_float(lhs), sf::neg(as_float(rhs))).v; };
 
 inline constexpr auto nmsub_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_mulAdd(f16(accumulator), f16_neg(f16(lhs)), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_mulAdd(f32(accumulator), f32_neg(f32(lhs)), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64(rhs)).v);
-    }
-};
+{ return sf::mul_add(as_float(accumulator), sf::neg(as_float(lhs)), as_float(rhs)).v; };
 
-/* 13.7. Vector Widening Floating-Point Fused Multiply-Add Instructions */
+// 13.7. Widening fused multiply-add: the accumulator is 2 * SEW wide
 inline constexpr auto wmacc_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
                                                    OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs)), f32(accumulator)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64(accumulator)).v);
-    }
-};
+{ return sf::mul_add(sf::widen(as_float(lhs)), sf::widen(as_float(rhs)), as_float(accumulator)).v; };
 
 inline constexpr auto wnmacc_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
                                                     OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(
-            f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16_neg(f16(rhs))), f32_neg(f32(accumulator))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(
-            f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64_neg(f64(accumulator))).v);
-    }
-};
+{ return sf::mul_add(sf::widen(as_float(lhs)), sf::widen(sf::neg(as_float(rhs))), sf::neg(as_float(accumulator))).v; };
 
 inline constexpr auto wmsac_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
                                                    OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(
-            f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs)), f32_neg(f32(accumulator))).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(
-            f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64_neg(f64(accumulator))).v);
-    }
-};
+{ return sf::mul_add(sf::widen(as_float(lhs)), sf::widen(as_float(rhs)), sf::neg(as_float(accumulator))).v; };
 
 inline constexpr auto wnmsac_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
                                                     OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(
-            f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16_neg(f16(rhs))), f32(accumulator)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(
-            f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64(accumulator)).v);
-    }
-};
+{ return sf::mul_add(sf::widen(as_float(lhs)), sf::widen(sf::neg(as_float(rhs))), as_float(accumulator)).v; };
 
-/* 13.8. Vector Floating-Point Square-Root Instruction */
-inline constexpr auto sqrt_float = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_sqrt(f16(lhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_sqrt(f32(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_sqrt(f64(lhs)).v);
-    }
-};
+// 13.8. Square root, 13.9. reciprocal square-root estimate, 13.10. reciprocal estimate
+inline constexpr auto sqrt_float = []<typename T>(T const lhs, OpContext &) -> T { return sf::sqrt(as_float(lhs)).v; };
 
-/* 13.9. Vector Floating-Point Reciprocal Square-Root Estimate Instruction */
 inline constexpr auto rsqrt7_float = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_rsqrte7(f16(lhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_rsqrte7(f32(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_rsqrte7(f64(lhs)).v);
-    }
-};
+{ return sf::rsqrte7(as_float(lhs)).v; };
 
-/* 13.10. Vector Floating-Point Reciprocal Estimate Instruction */
 inline constexpr auto rec7_float = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_recip7(f16(lhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_recip7(f32(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_recip7(f64(lhs)).v);
-    }
-};
+{ return sf::recip7(as_float(lhs)).v; };
 
-/* 13.11. Vector Floating-Point MIN/MAX Instructions */
+// 13.11. Min/max
 inline constexpr auto min_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_min(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_min(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_min(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::min(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto max_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_max(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_max(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_max(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::max(as_float(lhs), as_float(rhs)).v; };
 
-/* End 13.11. */
-/* 13.12. Vector Floating-Point Sign-Injection Instructions */
+// 13.12. Sign injection
 inline constexpr auto sgnj_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_sgnj(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_sgnj(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_sgnj(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::sgnj(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto sgnjn_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_sgnjn(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_sgnjn(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_sgnjn(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::sgnjn(as_float(lhs), as_float(rhs)).v; };
 
 inline constexpr auto sgnjx_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_sgnjx(f16(lhs), f16(rhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_sgnjx(f32(lhs), f32(rhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_sgnjx(f64(lhs), f64(rhs)).v);
-    }
-};
+{ return sf::sgnjx(as_float(lhs), as_float(rhs)).v; };
 
-/* End 13.12. */
-/* 13.13. Vector Floating-Point Compare Instructions */
+// 13.13. Compare
 inline constexpr auto eq_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<bool>(f16_eq(f16(lhs), f16(rhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<bool>(f32_eq(f32(lhs), f32(rhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<bool>(f64_eq(f64(lhs), f64(rhs)));
-    }
-};
+{ return sf::eq(as_float(lhs), as_float(rhs)); };
 
 inline constexpr auto ne_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<bool>(!f16_eq(f16(lhs), f16(rhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<bool>(!f32_eq(f32(lhs), f32(rhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<bool>(!f64_eq(f64(lhs), f64(rhs)));
-    }
-};
+{ return !sf::eq(as_float(lhs), as_float(rhs)); };
 
 inline constexpr auto lt_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<bool>(f16_lt(f16(lhs), f16(rhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<bool>(f32_lt(f32(lhs), f32(rhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<bool>(f64_lt(f64(lhs), f64(rhs)));
-    }
-};
+{ return sf::lt(as_float(lhs), as_float(rhs)); };
 
 inline constexpr auto le_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<bool>(f16_le(f16(lhs), f16(rhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<bool>(f32_le(f32(lhs), f32(rhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<bool>(f64_le(f64(lhs), f64(rhs)));
-    }
-};
+{ return sf::le(as_float(lhs), as_float(rhs)); };
 
 inline constexpr auto gt_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<bool>(f16_lt(f16(rhs), f16(lhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<bool>(f32_lt(f32(rhs), f32(lhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<bool>(f64_lt(f64(rhs), f64(lhs)));
-    }
-};
+{ return sf::lt(as_float(rhs), as_float(lhs)); };
 
 inline constexpr auto ge_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<bool>(f16_le(f16(rhs), f16(lhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<bool>(f32_le(f32(rhs), f32(lhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<bool>(f64_le(f64(rhs), f64(lhs)));
-    }
-};
+{ return sf::le(as_float(rhs), as_float(lhs)); };
 
-/* End 13.13. */
-/* 13.14. Vector Floating-Point Classify Instruction */
+// 13.14. Classify
 inline constexpr auto classify_float = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(0 | f16_classify(f16(lhs)));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(0 | f32_classify(f32(lhs)));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(0 | f64_classify(f64(lhs)));
-    }
-};
+{ return static_cast<T>(sf::classify(as_float(lhs))); };
 
-/* 13.17. Single-Width Floating-Point/Integer Type-Convert Instructions */
-// Float to (un)signed int, same width
+// 13.17. Single-width conversions (the rtz forms round towards zero, the others with frm)
 inline constexpr auto convert_xu_f = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_to_ui16(f16(lhs), softfloat_roundingMode, true));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_to_ui32(f32(lhs), softfloat_roundingMode, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_to_ui64(f64(lhs), softfloat_roundingMode, true));
-    }
-};
+{ return sf::to_int<T>(as_float(lhs), softfloat_roundingMode); };
 
 inline constexpr auto convert_x_f = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_to_i16(f16(lhs), softfloat_roundingMode, true));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_to_i32(f32(lhs), softfloat_roundingMode, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_to_i64(f64(lhs), softfloat_roundingMode, true));
-    }
-};
+{ return static_cast<T>(sf::to_int<signed_t<T>>(as_float(lhs), softfloat_roundingMode)); };
 
 inline constexpr auto convert_rtz_xu_f = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_to_ui16(f16(lhs), softfloat_round_minMag, true));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_to_ui32(f32(lhs), softfloat_round_minMag, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_to_ui64(f64(lhs), softfloat_round_minMag, true));
-    }
-};
+{ return sf::to_int<T>(as_float(lhs), softfloat_round_minMag); };
 
 inline constexpr auto convert_rtz_x_f = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(f16_to_i16(f16(lhs), softfloat_round_minMag, true));
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(f32_to_i32(f32(lhs), softfloat_round_minMag, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(f64_to_i64(f64(lhs), softfloat_round_minMag, true));
-    }
-};
+{ return static_cast<T>(sf::to_int<signed_t<T>>(as_float(lhs), softfloat_round_minMag)); };
 
-// (Un)signed int to float, same width
 inline constexpr auto convert_f_xu = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(ui32_to_f16(lhs).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(ui32_to_f32(lhs).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(ui64_to_f64(lhs).v);
-    }
-};
+{ return sf::to_float<bits_of<T>>(lhs).v; };
 
 inline constexpr auto convert_f_x = []<typename T>(T const lhs, OpContext &) -> T
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<T>(i32_to_f16(static_cast<int16_t>(lhs)).v);
-    }
-    else if constexpr (bits_of<T> == 32)
-    {
-        return static_cast<T>(i32_to_f32(static_cast<int32_t>(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 64);
-        return static_cast<T>(i64_to_f64(static_cast<int64_t>(lhs)).v);
-    }
-};
+{ return sf::to_float<bits_of<T>>(as_signed(lhs)).v; };
 
-/* End 13.17. */
-/* 13.18. Widening Floating-Point/Integer Type-Convert Instructions */
-// Float to (un)signed int, widening
+// 13.18. Widening conversions: the result is 2 * SEW wide
 inline constexpr auto convert_widening_xu_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f16_to_ui32(f16(lhs), softfloat_roundingMode, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f32_to_ui64(f32(lhs), softfloat_roundingMode, true));
-    }
-};
+{ return sf::to_int<wider_t<T>>(as_float(lhs), softfloat_roundingMode); };
 
 inline constexpr auto convert_widening_x_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f16_to_i32(f16(lhs), softfloat_roundingMode, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f32_to_i64(f32(lhs), softfloat_roundingMode, true));
-    }
-};
+{ return static_cast<wider_t<T>>(sf::to_int<signed_t<wider_t<T>>>(as_float(lhs), softfloat_roundingMode)); };
 
 inline constexpr auto convert_widening_rtz_xu_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f16_to_ui32(f16(lhs), softfloat_round_minMag, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f32_to_ui64(f32(lhs), softfloat_round_minMag, true));
-    }
-};
+{ return sf::to_int<wider_t<T>>(as_float(lhs), softfloat_round_minMag); };
 
 inline constexpr auto convert_widening_rtz_x_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f16_to_i32(f16(lhs), softfloat_round_minMag, true));
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f32_to_i64(f32(lhs), softfloat_round_minMag, true));
-    }
-};
+{ return static_cast<wider_t<T>>(sf::to_int<signed_t<wider_t<T>>>(as_float(lhs), softfloat_round_minMag)); };
 
-// (Un)signed int to float, widening
 inline constexpr auto convert_widening_f_xu = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(ui32_to_f32(lhs).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(ui32_to_f64(lhs).v);
-    }
-};
+{ return sf::to_float<2 * bits_of<T>>(lhs).v; };
 
 inline constexpr auto convert_widening_f_x = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(i32_to_f32(static_cast<int16_t>(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(i32_to_f64(static_cast<int32_t>(lhs)).v);
-    }
-};
+{ return sf::to_float<2 * bits_of<T>>(as_signed(lhs)).v; };
 
-// Float to float, widening
 inline constexpr auto convert_widening_f_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
-{
-    if constexpr (bits_of<T> == 16)
-    {
-        return static_cast<wider_t<T>>(f16_to_f32(f16(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<T> == 32);
-        return static_cast<wider_t<T>>(f32_to_f64(f32(lhs)).v);
-    }
-};
+{ return sf::widen(as_float(lhs)).v; };
 
-/* End 13.18. */
-/* 13.19. Narrowing Floating-Point/Integer Type-Convert Instructions */
-// Float to (un)signed int, narrowing
+// 13.19. Narrowing conversions: the source W is 2 * SEW wide
 inline constexpr auto convert_narrowing_xu_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(f32_to_ui16(f32(lhs), softfloat_roundingMode, true));
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(f64_to_ui32(f64(lhs), softfloat_roundingMode, true));
-    }
-};
+{ return sf::to_int<narrower_t<W>>(as_float(lhs), softfloat_roundingMode); };
 
 inline constexpr auto convert_narrowing_x_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(f32_to_i16(f32(lhs), softfloat_roundingMode, true));
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(f64_to_i32(f64(lhs), softfloat_roundingMode, true));
-    }
-};
+{ return static_cast<narrower_t<W>>(sf::to_int<signed_t<narrower_t<W>>>(as_float(lhs), softfloat_roundingMode)); };
 
 inline constexpr auto convert_narrowing_rtz_xu_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(f32_to_ui16(f32(lhs), softfloat_round_minMag, true));
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(f64_to_ui32(f64(lhs), softfloat_round_minMag, true));
-    }
-};
+{ return sf::to_int<narrower_t<W>>(as_float(lhs), softfloat_round_minMag); };
 
 inline constexpr auto convert_narrowing_rtz_x_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(f32_to_i16(f32(lhs), softfloat_round_minMag, true));
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(f64_to_i32(f64(lhs), softfloat_round_minMag, true));
-    }
-};
+{ return static_cast<narrower_t<W>>(sf::to_int<signed_t<narrower_t<W>>>(as_float(lhs), softfloat_round_minMag)); };
 
-// (Un)signed int to float, narrowing
 inline constexpr auto convert_narrowing_f_xu = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(ui32_to_f16(lhs).v);
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(ui64_to_f32(lhs).v);
-    }
-};
+{ return sf::to_float<bits_of<W> / 2>(lhs).v; };
 
 inline constexpr auto convert_narrowing_f_x = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(i32_to_f16(lhs).v);
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(i64_to_f32(lhs).v);
-    }
-};
+{ return sf::to_float<bits_of<W> / 2>(as_signed(lhs)).v; };
 
-// Float to float, narrowing
 inline constexpr auto convert_narrowing_f_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
-{
-    if constexpr (bits_of<narrower_t<W>> == 16)
-    {
-        return static_cast<narrower_t<W>>(f32_to_f16(f32(lhs)).v);
-    }
-    else
-    {
-        static_assert(bits_of<narrower_t<W>> == 32);
-        return static_cast<narrower_t<W>>(f64_to_f32(f64(lhs)).v);
-    }
-};
-
-/* End 13.19. */
+{ return sf::narrow(as_float(lhs)).v; };
