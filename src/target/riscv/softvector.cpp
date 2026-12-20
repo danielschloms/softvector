@@ -1944,9 +1944,11 @@ uint8_t vslidedown_vx(void *const vector_field, void *const scalar_field, uint16
     VTYPE::VTYPE const vt(vtype);
     auto const sew = decode_sew(vtype);
     auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
-    auto const offset = get_raw_scalar(scalar_field, xlen, rs1);
+    // x[rs1] is an unsigned XLEN bit offset. Source elements at or past VLMAX read as 0, so every offset >= VLMAX
+    // gives the same result: clamp it before narrowing to unsigned (on RV64, 2^32 + 1 would become 1)
+    auto const offset = std::min<uint64_t>(get_raw_scalar(scalar_field, xlen, rs1), vlmax);
 
-    slidedown(vector_field, vd, vs2, vlen, sew, instruction_mask_bit, vstart, offset, vl, vlmax);
+    slidedown(vector_field, vd, vs2, vlen, sew, instruction_mask_bit, vstart, static_cast<unsigned>(offset), vl, vlmax);
     return 0;
 }
 
