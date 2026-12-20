@@ -29,7 +29,7 @@ inline constexpr auto to_underlying(T val) -> std::underlying_type_t<T>
 //   op(lhs, rhs, accumulator, ctx) multiply-add: vd[i] = op(vs1[i] or the scalar, vs2[i], vd[i])
 //   op(lhs, ctx)                   unary: vd[i] = op(vs2[i])
 // The result type says what is written: T (or the wider or narrower type of a widening or narrowing operation), or
-// bool for a mask bit. The iterators in softvector.cpp only differ in where the operands are, not in these shapes.
+// bool for a mask bit. The iterators (vector/iterate.hpp) only differ in where the operands are, not in these shapes.
 //
 // Integer arithmetic must not overflow a signed type (undefined behaviour) or be promoted to int: operations compute
 // in wrapping_t (unsigned, at least as wide as unsigned int) or in wider_t, which holds every sum, difference and

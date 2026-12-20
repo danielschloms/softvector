@@ -5,7 +5,7 @@ the public `extern "C"` API that an instruction-set simulator calls to execute R
 vector instructions against a vector register file.
 
 The benchmarks target the hot path: the templated element-dispatcher kernels in
-`src/target/riscv/softvector.cpp` and the soft-float helpers in
+`src/target/riscv/vector/` and the soft-float helpers in
 `lib/softfloat-spike`.
 
 ## Building

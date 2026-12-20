@@ -3,7 +3,7 @@
 // These benchmarks drive the public C API exactly the way a RISC-V simulator
 // drives SoftVector: they hold a flat vector register file and repeatedly issue
 // RVV instructions over it. The goal is to expose the cost of the per-element
-// dispatch kernels in the non-legacy hot path (softvector.cpp / softfloat-ext).
+// dispatch kernels in the non-legacy hot path (vector/*.cpp / softfloat-ext).
 
 #include <cstdio>
 #include <cstdint>
