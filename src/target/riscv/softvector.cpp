@@ -3705,7 +3705,7 @@ inline constexpr void dispatch_iterate_widening_vf(void *const vector_field, voi
 {
     auto const sew = decode_sew(vtype);
     auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
+    auto const vd_base = vd * (elements_per_register >> 1);
     auto const vs2_base = vs2 * elements_per_register;
 
     auto const vs1_base_or_scalar = get_float_scalar(scalar_field, sew, flen, rs1);
@@ -3730,8 +3730,8 @@ inline constexpr void dispatch_iterate_widening_wf(void *const vector_field, voi
 {
     auto const sew = decode_sew(vtype);
     auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
+    auto const vd_base = vd * (elements_per_register >> 1);
+    auto const vs2_base = vs2 * (elements_per_register >> 1);
 
     auto const vs1_base_or_scalar = get_float_scalar(scalar_field, sew, flen, rs1);
 
