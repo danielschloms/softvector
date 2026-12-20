@@ -35,7 +35,7 @@
 
 // Calls body.template operator()<T>() with the element type T of `sew`; nothing for a SEW not in the list
 template <SignType Sign, unsigned... Bits, typename Body>
-inline auto dispatch_sew(SewList<Bits...> /*sews*/, unsigned const sew, Body &&body) -> bool
+[[gnu::always_inline]] inline auto dispatch_sew(SewList<Bits...> /*sews*/, unsigned const sew, Body &&body) -> bool
 {
     bool result = false;
     static_cast<void>(((sew == Bits && (result = body.template operator()<element_t<Bits, Sign>>(), true)) || ...));
@@ -43,25 +43,31 @@ inline auto dispatch_sew(SewList<Bits...> /*sews*/, unsigned const sew, Body &&b
 }
 
 // Calls body.template operator()<Mask>() with the mask mode of the instruction. With V0IsData, vm = 0 makes v0 data
-// (the carry or borrow in, or the merge selector) instead of the mask.
+// (the carry or borrow in, or the merge selector) instead of the mask. A mask that is all ones over [vstart, vl) runs
+// the unmasked body, which has the same effect and vectorizes.
 template <bool V0IsData, typename Body>
-inline auto dispatch_mask(uint8_t const instruction_mask_bit, Body &&body) -> bool
+[[gnu::always_inline]] inline auto dispatch_mask(VectorInstruction const &instruction, Body &&body) -> bool
 {
-    if (!is_masked_instruction(static_cast<bool>(instruction_mask_bit)))
+    // One call of the unmasked body, so it is inlined once
+    bool const unmasked =
+        !is_masked_instruction(static_cast<bool>(instruction.instruction_mask_bit)) ||
+        (!V0IsData && all_set(instruction.reg<uint64_t const>(0), instruction.vstart, instruction.vl));
+    if (unmasked)
     {
         return body.template operator()<MaskType::Unmasked>();
     }
     return body.template operator()<V0IsData ? MaskType::Carry : MaskType::Masked>();
 }
 
-// Calls body.template operator()<T, Mask>() with the element type and the mask mode of the instruction
+// Calls body.template operator()<T, Mask>() with the element type and the mask mode of the instruction. The three
+// dispatchers are always inlined, so each entry point is one function with its loops, and no call per SEW.
 template <SignType Sign, typename Sews, bool V0IsData = false, typename Body>
-inline auto dispatch(VectorInstruction const &instruction, Body &&body) -> bool
+[[gnu::always_inline]] inline auto dispatch(VectorInstruction const &instruction, Body &&body) -> bool
 {
     return dispatch_sew<Sign>(Sews{}, decode_sew(instruction.vtype),
                               [&]<typename T>()
                               {
-                                  return dispatch_mask<V0IsData>(instruction.instruction_mask_bit, [&]<MaskType Mask>()
+                                  return dispatch_mask<V0IsData>(instruction, [&]<MaskType Mask>()
                                                                  { return body.template operator()<T, Mask>(); });
                               });
 }
@@ -130,7 +136,7 @@ inline auto execute(VectorInstruction const &instruction, Source const source) -
 {
     if constexpr (K == Kind::MaskLogical)
     {
-        return static_cast<uint8_t>(dispatch_mask<false>(instruction.instruction_mask_bit, [&]<MaskType Mask>()
+        return static_cast<uint8_t>(dispatch_mask<false>(instruction, [&]<MaskType Mask>()
                                                          { return mask_logical<Mask, Op>(instruction, source); }));
     }
     else

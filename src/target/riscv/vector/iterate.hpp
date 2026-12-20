@@ -202,22 +202,39 @@ class MaskWriter
     uint64_t written_ = 0;
 };
 
-// ---------------------------------------------------------------------------
-// Word-level masked iteration
-//
-// RVV masks are stored as a flat bit array over the vector register file: the
-// mask bit for element `i` lives at `vector_elements[i / sew]` bit `i % sew`.
-// Because the element type width equals `Sew`, a whole mask word of `Sew` lanes
-// is exactly one element `vector_elements[g]`. We exploit this to process a
-// group of `Sew` lanes at once:
-//   * word == 0        -> every lane is inactive, skip the whole group (free),
-//   * word == all ones -> every lane is active, run the body in a straight-line
-//                         (branch-free, auto-vectorisable) inner loop,
-//   * otherwise        -> per-lane fallback (identical to the old behaviour).
-//
-// `Grouped` is true only for masked (non-"mask-as-data") instructions, where an
-// inactive lane must be left untouched. Mask-as-data and unmasked instructions
-// use `Grouped == false` and simply run the body once per lane.
+// Whether the mask bits [begin, end) are all set (false for an empty range). Once per instruction, so not inlined
+// into each instantiation.
+[[gnu::noinline]] inline auto all_set(uint64_t const *const mask, size_t const begin, size_t const end) -> bool
+{
+    if (begin >= end)
+    {
+        return false;
+    }
+    size_t const first = begin / 64;
+    size_t const last = (end - 1) / 64;
+    for (size_t word = first; word <= last; ++word)
+    {
+        auto relevant = ~uint64_t{ 0 };
+        if (word == first)
+        {
+            relevant &= ~uint64_t{ 0 } << (begin % 64);
+        }
+        if (word == last && end % 64 != 0)
+        {
+            relevant &= ~uint64_t{ 0 } >> (64 - (end % 64));
+        }
+        if ((mask[word] & relevant) != relevant)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Masked iteration over a bit array: the bit of element i is bit i % Sew of vf[i / Sew]. With Grouped, calls cb(i)
+// for the set bits i in [lo, hi) in increasing order and skips all-zero words; otherwise for every i in [lo, hi).
+// An instruction whose mask is all ones does not get here: dispatch_mask runs its unmasked instantiation, so the
+// masked one needs no second, vectorized copy of the loop for that case.
 template <typename Elm, unsigned Sew, bool Grouped, typename Cb>
 inline constexpr void mask_foreach(Elm const *const vf, std::size_t const lo, std::size_t const hi, Cb &&cb)
 {
@@ -235,34 +252,9 @@ inline constexpr void mask_foreach(Elm const *const vf, std::size_t const lo, st
         return;
     }
     using U = std::make_unsigned_t<Elm>;
-    constexpr U full = static_cast<U>(~static_cast<U>(0));
     std::size_t const g_first = lo / Sew;
     std::size_t const g_last = (hi - 1) / Sew;
 
-    // Tier 1: a fully-active mask (the ideal dense case) degrades cleanly to the
-    // flat unmasked loop, so the compiler auto-vectorises it exactly as well.
-    {
-        bool all = true;
-        for (std::size_t g = g_first; g <= g_last; ++g)
-        {
-            if (static_cast<U>(vf[g]) != full)
-            {
-                all = false;
-                break;
-            }
-        }
-        if (all)
-        {
-            for (std::size_t i = lo; i < hi; ++i)
-            {
-                cb(i);
-            }
-            return;
-        }
-    }
-
-    // Tier 2: skip all-zero words wholesale; otherwise run the body for every
-    // active lane. Mixed words fall back to the per-lane behaviour.
     for (std::size_t g = g_first; g <= g_last; ++g)
     {
         U const w = static_cast<U>(vf[g]);

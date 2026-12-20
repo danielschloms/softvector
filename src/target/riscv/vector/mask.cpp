@@ -245,7 +245,9 @@ uint8_t vmsof_m(void *const vector_field, [[maybe_unused]] uint16_t const vtype,
 uint8_t viota_m(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd,
                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
 {
-    auto const instruction = INSTRUCTION(instruction_mask_bit, 0);
+    // From element 0, also for the mask check of dispatch
+    auto instruction = INSTRUCTION(instruction_mask_bit, 0);
+    instruction.vstart = 0;
     dispatch<SignType::Unsigned, IntSews>(instruction,
                                           [&]<typename T, MaskType Mask>()
                                           {
