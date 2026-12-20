@@ -405,8 +405,8 @@ inline constexpr auto is_masked_instruction(bool const instruction_mask_bit) -> 
 inline constexpr auto is_masked_element(bool const element_mask_bit) -> bool;
 
 template <SignType Sign>
-inline constexpr uint64_t get_scalar(void *const scalar_field, unsigned const sew, unsigned const xlen,
-                                     unsigned const rs1);
+inline constexpr auto get_scalar(void *const scalar_field, unsigned const sew, unsigned const xlen,
+                                     unsigned const rs1) -> uint64_t;
 
 inline constexpr uint64_t get_raw_scalar(void *const scalar_field, unsigned const xlen, unsigned const rs1);
 
@@ -2342,28 +2342,23 @@ template <SignType Sign>
 inline constexpr uint64_t get_scalar(void *const scalar_field, unsigned const sew, unsigned const xlen,
                                      unsigned const rs1)
 {
+    // x[rs1] is sign extended to SEW if XLEN < SEW, and truncated to SEW if XLEN > SEW (spec 10.1). The result
+    // is then extended to 64 bit as the operation expects (zero for unsigned, sign for signed operations).
     uint64_t scalar = 0;
-    uint64_t const sew_mask = (1_u64 << sew) - 1;
     switch (xlen)
     {
     case 32:
-        scalar = static_cast<uint64_t>((static_cast<uint32_t *>(scalar_field))[rs1]) & sew_mask;
+        scalar = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t *>(scalar_field)[rs1]));
         break;
     case 64:
-        scalar = (static_cast<uint64_t *>(scalar_field))[rs1] & sew_mask;
+        scalar = static_cast<uint64_t *>(scalar_field)[rs1];
         break;
     default:
         // Invalid XLEN!
         break;
     }
 
-    if constexpr (Sign == SignType::Signed)
-    {
-        bool const msb_is_set = scalar & (1 << (sew - 1));
-        scalar |= (msb_is_set * (~sew_mask));
-    }
-
-    return scalar;
+    return mask_and_sign_extend_scalar(scalar, sew, Sign == SignType::Signed);
 }
 
 inline constexpr uint64_t get_raw_scalar(void *const scalar_field, unsigned const xlen, unsigned const rs1)
