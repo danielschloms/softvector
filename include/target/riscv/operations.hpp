@@ -1326,6 +1326,7 @@ inline constexpr Bit eq_float(uint64_t const lhs, uint64_t const rhs, SewType co
         // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
         break;
     }
+    return false;
 };
 
 inline constexpr Bit ne_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
@@ -1342,6 +1343,7 @@ inline constexpr Bit ne_float(uint64_t const lhs, uint64_t const rhs, SewType co
         // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
         break;
     }
+    return false;
 };
 
 inline constexpr Bit lt_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
@@ -1358,6 +1360,7 @@ inline constexpr Bit lt_float(uint64_t const lhs, uint64_t const rhs, SewType co
         // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
         break;
     }
+    return false;
 };
 
 inline constexpr Bit le_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
@@ -1374,6 +1377,7 @@ inline constexpr Bit le_float(uint64_t const lhs, uint64_t const rhs, SewType co
         // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
         break;
     }
+    return false;
 };
 
 inline constexpr Bit gt_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
@@ -1390,6 +1394,7 @@ inline constexpr Bit gt_float(uint64_t const lhs, uint64_t const rhs, SewType co
         // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
         break;
     }
+    return false;
 };
 
 inline constexpr Bit ge_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
@@ -1406,6 +1411,7 @@ inline constexpr Bit ge_float(uint64_t const lhs, uint64_t const rhs, SewType co
         // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
         break;
     }
+    return false;
 };
 /* End 13.13. */
 
