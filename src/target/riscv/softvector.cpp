@@ -51,6 +51,8 @@
 
 #include "arithmetic/softfloat-include.hpp"
 
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+
 /* --- Private structs & enums --- */
 
 enum class SignType
@@ -405,8 +407,8 @@ inline constexpr auto is_masked_instruction(bool const instruction_mask_bit) -> 
 inline constexpr auto is_masked_element(bool const element_mask_bit) -> bool;
 
 template <SignType Sign>
-inline constexpr auto get_scalar(void *const scalar_field, unsigned const sew, unsigned const xlen,
-                                     unsigned const rs1) -> uint64_t;
+inline constexpr auto get_scalar(void *const scalar_field, unsigned const sew, unsigned const xlen, unsigned const rs1)
+    -> uint64_t;
 
 inline constexpr uint64_t get_raw_scalar(void *const scalar_field, unsigned const xlen, unsigned const rs1);
 
@@ -2506,7 +2508,9 @@ inline constexpr void mask_foreach(Elm const *const vf, std::size_t const lo, st
     {
         U const w = static_cast<U>(vf[g]);
         if (w == 0)
+        {
             continue;
+        }
         std::size_t const g0 = g * Sew;
         std::size_t const b0 = g0 < lo ? lo : g0;
         std::size_t const b1 = (g0 + Sew) < hi ? (g0 + Sew) : hi;
@@ -2669,11 +2673,6 @@ inline constexpr void vv_iterate(void *const vector_field, uint16_t const vstart
                 Bit const lhs = static_cast<Bit>((vector_elements[vs2_base + (i / sew)] >> (i % sew)) & 1);
                 Bit const rhs = static_cast<Bit>((vector_elements[vs1_base + (i / sew)] >> (i % sew)) & 1);
                 store_element_bit(vector_elements, vd_base + (i / sew), i % sew, Op(lhs, rhs));
-            }
-            else if constexpr (std::is_same_v<OpType, AveragingOp>)
-            {
-                vector_elements[vd_base + i] =
-                    Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i], g_fp_rounding_mode);
             }
             else if constexpr (std::is_same_v<OpType, AveragingOpSewData>)
             {
@@ -2892,10 +2891,6 @@ inline constexpr void vxi_iterate(void *const vector_field, uint16_t const vstar
                 // I.e. here vs2 is rhs and vs1 lhs
                 vector_elements[vd_base + i] =
                     Op(scalar, vector_elements[vs2_base + i], vector_elements[vd_base + i], static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, AveragingOp>)
-            {
-                vector_elements[vd_base + i] = Op(vector_elements[vs2_base + i], scalar, g_fp_rounding_mode);
             }
             else if constexpr (std::is_same_v<OpType, AveragingOpSewData>)
             {
@@ -3932,3 +3927,5 @@ uint8_t vstore_segment_stride(void *const vector_field, uint8_t *const memory, u
     return strided_raw<VLSU::Direction::Store>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
                                                mem_offset, stride);
 }
+
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)

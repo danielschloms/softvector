@@ -198,7 +198,8 @@ inline constexpr auto zero_extend_immediate(uint8_t imm5) -> uint64_t
 
 inline constexpr auto get_n_bit_mask(size_t const n_bits) -> uint64_t
 {
-    return (1_u64 << (n_bits)) - 1;
+    // A shift by 64 is undefined, so 64 bits is a special case
+    return n_bits >= 64 ? ~0_u64 : (1_u64 << n_bits) - 1;
 }
 
 inline constexpr auto get_min_signed(size_t const sew) -> uint64_t
@@ -213,7 +214,7 @@ inline constexpr auto msb_is_set(uint64_t const value, size_t const sew) -> bool
 
 inline constexpr auto sign_extend(uint64_t const value, size_t const sew) -> uint64_t
 {
-    uint64_t const sew_mask = (1_u64 << sew) - 1;
+    uint64_t const sew_mask = get_n_bit_mask(sew);
     uint64_t const ext_mask = msb_is_set(value, sew) * (~sew_mask);
     return value | ext_mask;
 }

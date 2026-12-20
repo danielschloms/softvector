@@ -21,6 +21,10 @@ inline constexpr auto to_underlying(T val) -> std::underlying_type_t<T>
 }
 #endif
 
+// 128 bit integers (GCC/Clang extension) for the double width results of SEW = 64
+__extension__ using int128_t = __int128;
+__extension__ using uint128_t = unsigned __int128;
+
 enum class SewType : uint8_t
 {
     sew_8 = 8,
@@ -80,16 +84,14 @@ using MaskOp = Bit (*)(Bit const /* lhs */, Bit const /* rhs */);
 
 // Fixed Point Operations
 using SatResultOp = SatResult (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */);
-using AveragingOp = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */,
-                                 FPRoundingMode const /* rounding_mode */);
 using AveragingSatResultOp = SatResult (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */,
                                            FPRoundingMode const /* rounding_mode */);
 using AveragingOpSewData = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */,
                                         FPRoundingMode const /* rounding_mode */);
 
 template <typename F>
-concept FixedPointOp = std::is_same_v<F, SatResultOp> or std::is_same_v<F, AveragingOp> or
-                       std::is_same_v<F, AveragingSatResultOp> or std::is_same_v<F, AveragingOpSewData>;
+concept FixedPointOp =
+    std::is_same_v<F, SatResultOp> or std::is_same_v<F, AveragingSatResultOp> or std::is_same_v<F, AveragingOpSewData>;
 
 template <typename F>
 concept MaskDataOp = std::is_same_v<F, ValueResultOpMaskData> or std::is_same_v<F, BitResultOpSewMaskData>;
@@ -256,9 +258,14 @@ inline constexpr uint64_t max_int(uint64_t const lhs, uint64_t const rhs)
 
 // 11.10. Vector Single-Width Integer Multiply Instructions &
 // 11.12. Vector Widening Integer Multiply Instructions
+// The product of two sign extended (or zero extended) operands of up to 32 bits fits in 64 bits, so SEW < 64 is
+// computed in 64 bits. SEW = 64 needs the 128 bit product. `sew` is a constant in every instantiation of the
+// iterators, so the compiler only keeps one of the two paths.
+
 inline constexpr uint64_t mul_int(uint64_t const lhs, uint64_t const rhs)
 {
-    return static_cast<int64_t>(lhs) * static_cast<int64_t>(rhs);
+    // The low bits of the product are the same for signed and unsigned operands. Unsigned has no overflow.
+    return lhs * rhs;
 };
 
 inline constexpr uint64_t mulu_int(uint64_t const lhs, uint64_t const rhs)
@@ -268,26 +275,38 @@ inline constexpr uint64_t mulu_int(uint64_t const lhs, uint64_t const rhs)
 
 inline constexpr uint64_t mulsu_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
 {
-    auto const sew_mask = (1_u64 << to_underlying(sew)) - 1;
     // rhs is sign extended when read from the vector register, so mask it off again
-    return (static_cast<int64_t>(lhs) * (rhs & sew_mask));
+    return lhs * (rhs & get_n_bit_mask(to_underlying(sew)));
 };
 
 inline constexpr uint64_t mulh_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
 {
+    if (sew == SewType::sew_64)
+    {
+        auto const product = static_cast<int128_t>(static_cast<int64_t>(lhs)) * static_cast<int64_t>(rhs);
+        return static_cast<uint64_t>(product >> 64);
+    }
     return (static_cast<int64_t>(lhs) * static_cast<int64_t>(rhs)) >> to_underlying(sew);
 };
 
 inline constexpr uint64_t mulhu_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
 {
+    if (sew == SewType::sew_64)
+    {
+        return static_cast<uint64_t>((static_cast<uint128_t>(lhs) * rhs) >> 64);
+    }
     return (lhs * rhs) >> to_underlying(sew);
 };
 
 inline constexpr uint64_t mulhsu_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
 {
-    auto const sew_mask = (1_u64 << to_underlying(sew)) - 1;
+    if (sew == SewType::sew_64)
+    {
+        auto const product = static_cast<int128_t>(static_cast<int64_t>(lhs)) * static_cast<int128_t>(rhs);
+        return static_cast<uint64_t>(product >> 64);
+    }
     // rhs is sign extended when read from the vector register, so mask it off again
-    return (static_cast<int64_t>(lhs) * (rhs & sew_mask)) >> to_underlying(sew);
+    return (lhs * (rhs & get_n_bit_mask(to_underlying(sew)))) >> to_underlying(sew);
 };
 
 /* 11.11. Vector Integer Divide Instructions */
@@ -349,16 +368,14 @@ inline constexpr uint64_t macc(uint64_t const lhs, uint64_t const rhs, uint64_t 
 
 inline constexpr uint64_t maccsu(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator, SewType const sew)
 {
-    auto const sew_mask = (1_u64 << to_underlying(sew)) - 1;
     // rhs is sign extended when read from the vector register, so mask it off again
-    return accumulator + (lhs * (rhs & sew_mask));
+    return accumulator + (lhs * (rhs & get_n_bit_mask(to_underlying(sew))));
 }
 
 inline constexpr uint64_t maccus(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator, SewType const sew)
 {
-    auto const sew_mask = (1_u64 << to_underlying(sew)) - 1;
-    // rhs is sign extended when read from the vector register, so mask it off again
-    return accumulator + ((lhs & sew_mask) * rhs);
+    // lhs is sign extended when read from the vector register, so mask it off again
+    return accumulator + ((lhs & get_n_bit_mask(to_underlying(sew))) * rhs);
 }
 
 inline constexpr uint64_t nmsac(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator)
@@ -438,7 +455,8 @@ inline constexpr SatResult saddu(uint64_t const lhs, uint64_t const rhs, SewType
 
 inline constexpr SatResult ssub(uint64_t const lhs, uint64_t const rhs, SewType const sew)
 {
-    uint64_t const res = static_cast<int64_t>(lhs) - static_cast<int64_t>(rhs);
+    // Unsigned, as the signed subtraction overflows at SEW = 64
+    uint64_t const res = lhs - rhs;
     auto msb_lhs = msb_is_set(lhs, to_underlying(sew));
     auto msb_rhs = msb_is_set(rhs, to_underlying(sew));
     auto msb_res = msb_is_set(res, to_underlying(sew));
@@ -470,154 +488,119 @@ inline constexpr SatResult ssubu(uint64_t const lhs, uint64_t const rhs, SewType
 
 /* 12.2. Vector Single-Width Averaging Add and Subtract */
 
-inline constexpr uint64_t roundoff_unsigned(uint64_t const value, uint8_t const rounding_bits,
-                                            FPRoundingMode const rounding_mode)
+/**
+ * @brief Shifts value right by d bits and rounds according to vxrm (spec 3.8, roundoff_unsigned/signed).
+ *
+ * T is the type of the value (signed for an arithmetic shift), U the unsigned type of the same width, which the
+ * bit tests use. d must be smaller than the width of T.
+ */
+template <typename T, typename U>
+inline constexpr T roundoff(T const value, unsigned const d, FPRoundingMode const rounding_mode)
 {
-    // Only lower 2 bits are used
-    // rounding_mode &= 0b11;
-
-    if (rounding_bits == 0)
+    if (d == 0)
     {
         return value;
     }
-    auto rounding_increment = false;
-    auto range_zero_check = false;
-    auto bitmask = 0_u64;
+    auto const bits = static_cast<U>(value);
+    U const one = 1;
+    bool const guard = static_cast<bool>((bits >> (d - 1)) & one); // v[d-1]
+    bool const lsb = static_cast<bool>((bits >> d) & one);         // v[d]
+    bool const sticky = (bits & ((one << (d - 1)) - one)) != 0;    // v[d-2:0] != 0
 
+    bool increment = false;
     switch (rounding_mode)
     {
     case FPRoundingMode::rnu:
-    {
-        rounding_increment = static_cast<bool>(value & (1_u64 << (rounding_bits - 1)));
+        increment = guard;
         break;
-    }
     case FPRoundingMode::rne:
-    {
-        // Needs check v[d-2:0] != 0
-        if (rounding_bits >= 2)
-        {
-            // Bitmask for v[d-2 : 0]
-            bitmask = (1_u64 << (rounding_bits - 1)) - 1;
-            range_zero_check = value & bitmask;
-        }
-        // v[d-1] & (v[d-2:0] != 0 | v[d])
-        bool condition_1 = (value & (1_u64 << (rounding_bits - 1)));
-        bool condition_2 = static_cast<bool>(range_zero_check || (value & (1 << rounding_bits)));
-        rounding_increment = condition_1 && condition_2;
+        increment = guard && (sticky || lsb);
         break;
-    }
     case FPRoundingMode::rdn:
-    {
-        // rounding_increment = 0;
         break;
-    }
     case FPRoundingMode::rod:
-    {
-        // Bitmask for v[d-1 : 0]
-        bitmask = (1 << (rounding_bits)) - 1;
-        // Needs check v[d-1:0] != 0
-        range_zero_check = value & bitmask;
-        rounding_increment = !static_cast<bool>(value & (1_u64 << rounding_bits)) && range_zero_check;
+        increment = !lsb && (guard || sticky);
         break;
     }
-    default:
-    {
-        // Illegal!
-        break;
-    }
-    }
+    return static_cast<T>((value >> d) + static_cast<T>(increment));
+}
 
-    return (value >> rounding_bits) + rounding_increment;
+inline constexpr uint64_t roundoff_unsigned(uint64_t const value, uint8_t const rounding_bits,
+                                            FPRoundingMode const rounding_mode)
+{
+    return roundoff<uint64_t, uint64_t>(value, rounding_bits, rounding_mode);
 }
 
 inline constexpr int64_t roundoff_signed(int64_t const value, uint8_t const rounding_bits,
                                          FPRoundingMode const rounding_mode)
 {
-    if (rounding_bits == 0)
-    {
-        return value;
-    }
-
-    // Only lower 2 bits are used
-    // rounding_mode &= 0b11;
-    auto range_zero_check = false;
-    auto bitmask = 0_i64;
-
-    auto rounding_increment = false;
-    switch (rounding_mode)
-    {
-    case FPRoundingMode::rnu:
-    {
-        rounding_increment = static_cast<bool>(value & (1_i64 << (rounding_bits - 1)));
-        break;
-    }
-    case FPRoundingMode::rne:
-    {
-        // Needs check v[d-2:0] != 0
-        if (rounding_bits >= 2)
-        {
-            // Bitmask for v[d-2 : 0]
-            bitmask = (1_i64 << (rounding_bits - 1)) - 1;
-            range_zero_check = value & bitmask;
-        }
-        // v[d-1] & (v[d-2:0] != 0 | v[d])
-        bool condition_1 = (value & (1_i64 << (rounding_bits - 1)));
-        bool condition_2 = static_cast<bool>(range_zero_check || (value & (1 << rounding_bits)));
-        rounding_increment = condition_1 && condition_2;
-        break;
-    }
-    case FPRoundingMode::rdn:
-    {
-        // rounding_increment = 0;
-        break;
-    }
-    case FPRoundingMode::rod:
-    {
-        // Bitmask for v[d-1 : 0]
-        bitmask = (1_i64 << (rounding_bits)) - 1;
-        // Needs check v[d-1:0] != 0
-        range_zero_check = value & bitmask;
-        rounding_increment = !static_cast<bool>(value & (1_i64 << rounding_bits)) && range_zero_check;
-        break;
-    }
-    default:
-    {
-        // Illegal!
-        break;
-    }
-    }
-
-    return (value >> rounding_bits) + rounding_increment;
+    return roundoff<int64_t, uint64_t>(value, rounding_bits, rounding_mode);
 }
 
-inline constexpr uint64_t aadd(uint64_t const lhs, uint64_t const rhs, FPRoundingMode const rounding_mode)
+// The averaging operations need one bit more than SEW for the sum or difference. Operands of SEW < 64 are sign
+// (or zero) extended to 64 bits, so 64 bits are enough, SEW = 64 needs 128 bits. The result is (sum >> 1), so it
+// fits SEW bits again. `sew` is a constant in every instantiation of the iterators.
+
+inline constexpr uint64_t aadd(uint64_t const lhs, uint64_t const rhs, SewType const sew,
+                               FPRoundingMode const rounding_mode)
 {
-    auto res = static_cast<int64_t>(lhs) + static_cast<int64_t>(rhs);
-    return roundoff_signed(res, 1, rounding_mode);
+    if (sew == SewType::sew_64)
+    {
+        auto const res = static_cast<int128_t>(static_cast<int64_t>(lhs)) + static_cast<int64_t>(rhs);
+        return static_cast<uint64_t>(roundoff<int128_t, uint128_t>(res, 1, rounding_mode));
+    }
+    return roundoff_signed(static_cast<int64_t>(lhs + rhs), 1, rounding_mode);
 };
 
-inline constexpr uint64_t aaddu(uint64_t const lhs, uint64_t const rhs, FPRoundingMode const rounding_mode)
+inline constexpr uint64_t aaddu(uint64_t const lhs, uint64_t const rhs, SewType const sew,
+                                FPRoundingMode const rounding_mode)
 {
-    auto res = lhs + rhs;
-    return roundoff_unsigned(res, 1, rounding_mode);
+    if (sew == SewType::sew_64)
+    {
+        auto const res = static_cast<uint128_t>(lhs) + rhs;
+        return static_cast<uint64_t>(roundoff<uint128_t, uint128_t>(res, 1, rounding_mode));
+    }
+    return roundoff_unsigned(lhs + rhs, 1, rounding_mode);
 };
 
-inline constexpr uint64_t asub(uint64_t const lhs, uint64_t const rhs, FPRoundingMode const rounding_mode)
+inline constexpr uint64_t asub(uint64_t const lhs, uint64_t const rhs, SewType const sew,
+                               FPRoundingMode const rounding_mode)
 {
-    auto res = static_cast<int64_t>(lhs) - static_cast<int64_t>(rhs);
-    return roundoff_signed(res, 1, rounding_mode);
+    if (sew == SewType::sew_64)
+    {
+        auto const res = static_cast<int128_t>(static_cast<int64_t>(lhs)) - static_cast<int64_t>(rhs);
+        return static_cast<uint64_t>(roundoff<int128_t, uint128_t>(res, 1, rounding_mode));
+    }
+    return roundoff_signed(static_cast<int64_t>(lhs - rhs), 1, rounding_mode);
 };
 
-inline constexpr uint64_t asubu(uint64_t const lhs, uint64_t const rhs, FPRoundingMode const rounding_mode)
+inline constexpr uint64_t asubu(uint64_t const lhs, uint64_t const rhs, SewType const sew,
+                                FPRoundingMode const rounding_mode)
 {
-    auto res = lhs - rhs;
-    return roundoff_unsigned(res, 1, rounding_mode);
+    if (sew == SewType::sew_64)
+    {
+        // The difference may be negative: compute it as a signed 65 bit value, the low SEW bits of the result
+        // are the same for an arithmetic and a logical shift
+        auto const res = static_cast<int128_t>(lhs) - static_cast<int128_t>(rhs);
+        return static_cast<uint64_t>(roundoff<int128_t, uint128_t>(res, 1, rounding_mode));
+    }
+    return roundoff_unsigned(lhs - rhs, 1, rounding_mode);
 };
 
 /* 12.3. Vector Single-Width Fractional Multiply with Rounding and Saturation */
 inline constexpr SatResult smul(uint64_t const lhs, uint64_t const rhs, SewType const sew,
                                 FPRoundingMode const rounding_mode)
 {
+    if (sew == SewType::sew_64)
+    {
+        // The 128 bit product, shifted right by 63, can only exceed the int64_t range for INT64_MIN * INT64_MIN
+        auto const product = static_cast<int128_t>(static_cast<int64_t>(lhs)) * static_cast<int64_t>(rhs);
+        auto const res = roundoff<int128_t, uint128_t>(product, 63, rounding_mode);
+        auto constexpr max = static_cast<int128_t>(std::numeric_limits<int64_t>::max());
+        auto constexpr min = static_cast<int128_t>(std::numeric_limits<int64_t>::min());
+        auto const clamped_res = std::clamp(res, min, max);
+        return { static_cast<uint64_t>(clamped_res), clamped_res != res };
+    }
     auto res = (static_cast<int64_t>(lhs) * static_cast<int64_t>(rhs));
     res = roundoff_signed(res, to_underlying(sew) - 1, rounding_mode);
     auto const clamped_res = saturate_boundary_signed(res, to_underlying(sew));
