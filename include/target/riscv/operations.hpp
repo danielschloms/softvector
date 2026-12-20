@@ -21,17 +21,23 @@ inline constexpr auto to_underlying(T val) -> std::underlying_type_t<T>
 }
 #endif
 
+// The operations of the vector instructions, one per element.
+//
+// An operation is a lambda over the element type T, which is signed or unsigned as the instruction reads its
+// elements. SEW is the width of T, so an operation instantiated for T has no runtime SEW. The shapes are:
+//   op(lhs, rhs, ctx)              vd[i] = op(vs2[i], vs1[i] or the scalar)
+//   op(lhs, rhs, accumulator, ctx) multiply-add: vd[i] = op(vs1[i] or the scalar, vs2[i], vd[i])
+//   op(lhs, ctx)                   unary: vd[i] = op(vs2[i])
+// The result type says what is written: T (or the wider or narrower type of a widening or narrowing operation), or
+// bool for a mask bit. The iterators in softvector.cpp only differ in where the operands are, not in these shapes.
+//
+// Integer arithmetic must not overflow a signed type (undefined behaviour) or be promoted to int: operations compute
+// in wrapping_t (unsigned, at least as wide as unsigned int) or in wider_t, which holds every sum, difference and
+// product of two operands.
+
 // 128 bit integers (GCC/Clang extension) for the double width results of SEW = 64
 __extension__ using int128_t = __int128;
 __extension__ using uint128_t = unsigned __int128;
-
-enum class SewType : uint8_t
-{
-    sew_8 = 8,
-    sew_16 = 16,
-    sew_32 = 32,
-    sew_64 = 64
-};
 
 enum class FPRoundingMode : uint8_t
 {
@@ -41,651 +47,431 @@ enum class FPRoundingMode : uint8_t
     rod = 3
 };
 
-struct SatResult
-{
-    uint64_t result;
-    bool sat;
-};
-
-template <unsigned Sew>
-concept ValidSew = (Sew == 8) or (Sew == 16) or (Sew == 32) or (Sew == 64);
-
-template <typename T>
-concept ValidVectorElementType =
-    std::is_same_v<T, uint8_t> or std::is_same_v<T, uint16_t> or std::is_same_v<T, uint32_t> or
-    std::is_same_v<T, uint64_t> or std::is_same_v<T, int8_t> or std::is_same_v<T, int16_t> or
-    std::is_same_v<T, int32_t> or std::is_same_v<T, int64_t>;
-
-template <typename T>
-concept ValidScalarType = std::is_same_v<T, uint32_t> or std::is_same_v<T, uint64_t> or std::is_same_v<T, int32_t> or
-                          std::is_same_v<T, int64_t>;
-
 using Bit = bool;
 
-using ValueResultOp = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */);
-using ValueResultOpMaskData = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */,
-                                           Bit const /* mask data bit */);
-using ValueResultOpSewData = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */);
-
-using UnaryOp = uint64_t (*)(uint64_t const val);
-using UnaryOpSewData = uint64_t (*)(uint64_t const /* val */, SewType const /* sew */);
-
-using BitResultOp = Bit (*)(uint64_t const /* lhs */, uint64_t const /* rhs */);
-using BitResultOpSewData = Bit (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const);
-using BitResultOpMaskData = Bit (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, Bit const);
-using BitResultOpSewMaskData = Bit (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const, Bit const);
-
-using AccumulatorOp = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */,
-                                   uint64_t const /* accumulator */);
-using AccumulatorOpSewData = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */,
-                                          uint64_t const /* accumulator */, SewType const /* sew */);
-
-using MaskOp = Bit (*)(Bit const /* lhs */, Bit const /* rhs */);
-
-// Fixed Point Operations
-using SatResultOp = SatResult (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */);
-using AveragingSatResultOp = SatResult (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */,
-                                           FPRoundingMode const /* rounding_mode */);
-using AveragingOpSewData = uint64_t (*)(uint64_t const /* lhs */, uint64_t const /* rhs */, SewType const /* sew */,
-                                        FPRoundingMode const /* rounding_mode */);
-
-template <typename F>
-concept FixedPointOp =
-    std::is_same_v<F, SatResultOp> or std::is_same_v<F, AveragingSatResultOp> or std::is_same_v<F, AveragingOpSewData>;
-
-template <typename F>
-concept MaskDataOp = std::is_same_v<F, ValueResultOpMaskData> or std::is_same_v<F, BitResultOpSewMaskData>;
-
-template <typename F>
-concept ValidOperation =
-    std::is_same_v<F, ValueResultOp> or std::is_same_v<F, ValueResultOpSewData> or std::is_same_v<F, BitResultOp> or
-    std::is_same_v<F, BitResultOpSewData> or std::is_same_v<F, AccumulatorOp> or
-    std::is_same_v<F, AccumulatorOpSewData> or std::is_same_v<F, MaskOp> or std::is_same_v<F, UnaryOp> or
-    std::is_same_v<F, UnaryOpSewData> or FixedPointOp<F> or MaskDataOp<F>;
-
-inline constexpr uint64_t add_int(uint64_t const lhs, uint64_t const rhs)
+// What an operation may read or write besides its operands
+struct OpContext
 {
-    return lhs + rhs;
-}
-
-inline constexpr uint64_t sub_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs - rhs;
-}
-
-inline constexpr uint64_t rsub_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return rhs - lhs;
-}
-
-// ValueResultOpMaskData
-// Regular operations that take in a mask bit (v0)
-// e.g. vmerge, vadc, vsbc
-inline constexpr uint64_t adc_int(uint64_t const lhs, uint64_t const rhs, Bit carry)
-{
-    return lhs + rhs + carry;
-}
-
-inline constexpr uint64_t sbc_int(uint64_t const lhs, uint64_t const rhs, Bit borrow)
-{
-    return lhs - rhs - borrow;
-}
-
-inline constexpr uint64_t merge(uint64_t const lhs, uint64_t const rhs, Bit choice)
-{
-    return choice ? rhs : lhs;
-}
-
-inline constexpr Bit madc(uint64_t const lhs, uint64_t const rhs, SewType const sew, Bit const carry)
-{
-    auto const result = lhs + rhs + carry;
-
-    auto const msb_lhs = msb_is_set(lhs, to_underlying(sew));
-    auto const msb_rhs = msb_is_set(rhs, to_underlying(sew));
-    auto const msb_result = msb_is_set(result, to_underlying(sew));
-
-    // Carry out if:
-    // - MSB of both operands are set
-    // - MSB of one operand is set, but result MSB is not set
-    return (msb_lhs && msb_rhs) || (msb_lhs && !msb_rhs && !msb_result) || (!msb_lhs && msb_rhs && !msb_result);
-}
-
-inline constexpr Bit msbc(uint64_t const lhs, uint64_t const rhs, SewType const sew, Bit const borrow)
-{
-    auto const result = lhs - rhs - borrow;
-
-    auto const msb_lhs = msb_is_set(lhs, to_underlying(sew));
-    auto const msb_rhs = msb_is_set(rhs, to_underlying(sew));
-    auto const msb_result = msb_is_set(result, to_underlying(sew));
-
-    // Borrow out if:
-    // - MSB of rhs is set and MSB of lhs is not set
-    // - MSB of result is set and MSB of lhs = MSB of rhs
-    return (!msb_lhs && msb_rhs) || (msb_lhs && msb_rhs && msb_result) || (!msb_lhs && !msb_rhs && msb_result);
-}
-
-inline constexpr uint64_t and_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs & rhs;
-}
-
-inline constexpr uint64_t or_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs | rhs;
-}
-
-inline constexpr uint64_t xor_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs ^ rhs;
-}
-
-inline constexpr uint64_t sll_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-    return lhs << (rhs & (to_underlying(sew) - 1));
-}
-
-inline constexpr uint64_t srl_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-    return lhs >> (rhs & (to_underlying(sew) - 1));
-}
-
-inline constexpr uint64_t sra_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-    return static_cast<int64_t>(lhs) >> (rhs & (to_underlying(sew) - 1));
-}
-
-inline constexpr Bit eq_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs == rhs;
+    FPRoundingMode vxrm = FPRoundingMode::rnu; // fixed-point rounding mode
+    bool carry = false;     // v0 bit as carry-in, borrow-in or merge selector (vadc, vsbc, vmadc, vmsbc, vmerge)
+    bool saturated = false; // set by saturating operations (vxsat)
 };
 
-inline constexpr Bit ne_int(uint64_t const lhs, uint64_t const rhs)
+// --- Element types ---
+
+template <unsigned Bits>
+struct IntTypes;
+template <>
+struct IntTypes<8>
 {
-    return lhs != rhs;
+    using u = uint8_t;
+    using s = int8_t;
+};
+template <>
+struct IntTypes<16>
+{
+    using u = uint16_t;
+    using s = int16_t;
+};
+template <>
+struct IntTypes<32>
+{
+    using u = uint32_t;
+    using s = int32_t;
+};
+template <>
+struct IntTypes<64>
+{
+    using u = uint64_t;
+    using s = int64_t;
+};
+template <>
+struct IntTypes<128>
+{
+    using u = uint128_t;
+    using s = int128_t;
 };
 
-inline constexpr Bit ltu_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs < rhs;
-};
+template <unsigned Bits>
+using uint_t = typename IntTypes<Bits>::u;
+template <unsigned Bits>
+using int_t = typename IntTypes<Bits>::s;
 
-inline constexpr Bit lt_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return static_cast<int64_t>(lhs) < static_cast<int64_t>(rhs);
-};
+template <typename T>
+inline constexpr unsigned bits_of = sizeof(T) * 8;
 
-inline constexpr Bit leu_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs <= rhs;
-};
+// The element types of SEW 8 to 64
+template <typename T>
+concept ValidVectorElementType = std::is_integral_v<T> && sizeof(T) <= sizeof(uint64_t);
 
-inline constexpr Bit le_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return static_cast<int64_t>(lhs) <= static_cast<int64_t>(rhs);
-};
+// (Also for the 128 bit types, which std::is_signed does not know in strict ISO mode)
+template <typename T>
+inline constexpr bool is_signed_int = static_cast<T>(-1) < static_cast<T>(0);
 
-inline constexpr Bit gtu_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return lhs > rhs;
-};
+template <typename T>
+using unsigned_t = uint_t<bits_of<T>>;
+template <typename T>
+using signed_t = int_t<bits_of<T>>;
 
-inline constexpr Bit gt_int(uint64_t const lhs, uint64_t const rhs)
-{
-    return static_cast<int64_t>(lhs) > static_cast<int64_t>(rhs);
-};
+// The integer type of twice (half) the width, with the same signedness
+template <typename T>
+using wider_t = std::conditional_t<is_signed_int<T>, int_t<2 * bits_of<T>>, uint_t<2 * bits_of<T>>>;
+template <typename T>
+using narrower_t = std::conditional_t<is_signed_int<T>, int_t<bits_of<T> / 2>, uint_t<bits_of<T> / 2>>;
 
-// 11.9. Vector Integer Min/Max Instructions
-
-inline constexpr uint64_t minu_int(uint64_t const lhs, uint64_t const rhs)
+template <typename T>
+inline constexpr auto as_unsigned(T const value) -> unsigned_t<T>
 {
-    return std::min(lhs, rhs);
+    return static_cast<unsigned_t<T>>(value);
 }
 
-inline constexpr uint64_t min_int(uint64_t const lhs, uint64_t const rhs)
+template <typename T>
+inline constexpr auto as_signed(T const value) -> signed_t<T>
 {
-    return std::min(static_cast<int64_t>(lhs), static_cast<int64_t>(rhs));
+    return static_cast<signed_t<T>>(value);
 }
 
-inline constexpr uint64_t maxu_int(uint64_t const lhs, uint64_t const rhs)
+// Unsigned, and at least as wide as unsigned int: arithmetic modulo 2^n without promotion to (signed) int
+template <typename T>
+using wrapping_t = std::common_type_t<unsigned_t<T>, unsigned>;
+
+template <typename T>
+inline constexpr auto wrapping(T const value) -> wrapping_t<T>
 {
-    return std::max(lhs, rhs);
+    return static_cast<wrapping_t<T>>(value);
 }
 
-inline constexpr uint64_t max_int(uint64_t const lhs, uint64_t const rhs)
+// Widens to the signed type of twice the width, which holds every sum, difference and product of two T
+template <typename T>
+inline constexpr auto widen_signed(T const value) -> int_t<2 * bits_of<T>>
 {
-    return std::max(static_cast<int64_t>(lhs), static_cast<int64_t>(rhs));
+    return static_cast<int_t<2 * bits_of<T>>>(value);
 }
 
-// 11.10. Vector Single-Width Integer Multiply Instructions &
-// 11.12. Vector Widening Integer Multiply Instructions
-// The product of two sign extended (or zero extended) operands of up to 32 bits fits in 64 bits, so SEW < 64 is
-// computed in 64 bits. SEW = 64 needs the 128 bit product. `sew` is a constant in every instantiation of the
-// iterators, so the compiler only keeps one of the two paths.
+// --- 11. Vector Integer Arithmetic Instructions ---
 
-inline constexpr uint64_t mul_int(uint64_t const lhs, uint64_t const rhs)
+inline constexpr auto add_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(wrapping(lhs) + wrapping(rhs)); };
+
+inline constexpr auto sub_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(wrapping(lhs) - wrapping(rhs)); };
+
+inline constexpr auto rsub_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(wrapping(rhs) - wrapping(lhs)); };
+
+// 11.2. Widening add/subtract: vw*.vv/vx (both operands SEW wide), vw*.wv/wx (lhs 2 * SEW wide). The operands are
+// sign or zero extended, as T is signed or unsigned.
+inline constexpr auto wadd_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
+{ return static_cast<wider_t<T>>(wrapping(static_cast<wider_t<T>>(lhs)) + wrapping(static_cast<wider_t<T>>(rhs))); };
+
+inline constexpr auto wsub_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
+{ return static_cast<wider_t<T>>(wrapping(static_cast<wider_t<T>>(lhs)) - wrapping(static_cast<wider_t<T>>(rhs))); };
+
+inline constexpr auto wadd_w_int = []<typename T>(wider_t<T> const lhs, T const rhs, OpContext &) -> wider_t<T>
+{ return static_cast<wider_t<T>>(wrapping(lhs) + wrapping(static_cast<wider_t<T>>(rhs))); };
+
+inline constexpr auto wsub_w_int = []<typename T>(wider_t<T> const lhs, T const rhs, OpContext &) -> wider_t<T>
+{ return static_cast<wider_t<T>>(wrapping(lhs) - wrapping(static_cast<wider_t<T>>(rhs))); };
+
+// 11.4. Add-with-carry / subtract-with-borrow, and 11.15. merge: the carry, borrow or selector is the v0 bit
+inline constexpr auto adc_int = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(wrapping(lhs) + wrapping(rhs) + static_cast<unsigned>(ctx.carry)); };
+
+inline constexpr auto sbc_int = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(wrapping(lhs) - wrapping(rhs) - static_cast<unsigned>(ctx.carry)); };
+
+inline constexpr auto merge = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return ctx.carry ? rhs : lhs; };
+
+// Carry out of lhs + rhs + carry, borrow out of lhs - rhs - borrow: computed in twice the width
+inline constexpr auto madc = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> bool
 {
-    // The low bits of the product are the same for signed and unsigned operands. Unsigned has no overflow.
-    return lhs * rhs;
+    using W = uint_t<2 * bits_of<T>>;
+    auto const sum = static_cast<W>(as_unsigned(lhs)) + static_cast<W>(as_unsigned(rhs)) + static_cast<W>(ctx.carry);
+    return (sum >> bits_of<T>) != 0;
 };
 
-inline constexpr uint64_t mulu_int(uint64_t const lhs, uint64_t const rhs)
+inline constexpr auto msbc = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> bool
 {
-    return lhs * rhs;
+    using W = uint_t<2 * bits_of<T>>;
+    return static_cast<W>(as_unsigned(lhs)) < static_cast<W>(as_unsigned(rhs)) + static_cast<W>(ctx.carry);
 };
 
-inline constexpr uint64_t mulsu_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+// 11.5. Bitwise logical
+inline constexpr auto and_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(lhs & rhs); };
+
+inline constexpr auto or_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(lhs | rhs); };
+
+inline constexpr auto xor_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(lhs ^ rhs); };
+
+// 11.6. Shifts: the shift amount is the low log2(SEW) bits of rhs
+template <typename T>
+inline constexpr auto shift_amount(T const rhs) -> unsigned
 {
-    // rhs is sign extended when read from the vector register, so mask it off again
-    return lhs * (rhs & get_n_bit_mask(to_underlying(sew)));
+    return static_cast<unsigned>(as_unsigned(rhs) & (bits_of<T> - 1));
+}
+
+inline constexpr auto sll_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(wrapping(lhs) << shift_amount(rhs)); };
+
+inline constexpr auto srl_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(as_unsigned(lhs) >> shift_amount(rhs)); };
+
+inline constexpr auto sra_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(as_signed(lhs) >> shift_amount(rhs)); };
+
+// 11.7. Narrowing shifts: lhs is 2 * SEW wide, the shift amount the low log2(2 * SEW) bits of rhs
+inline constexpr auto nsrl_int = []<typename W>(W const lhs, narrower_t<W> const rhs, OpContext &) -> narrower_t<W>
+{ return static_cast<narrower_t<W>>(as_unsigned(lhs) >> (as_unsigned(rhs) & (bits_of<W> - 1))); };
+
+inline constexpr auto nsra_int = []<typename W>(W const lhs, narrower_t<W> const rhs, OpContext &) -> narrower_t<W>
+{ return static_cast<narrower_t<W>>(as_signed(lhs) >> (as_unsigned(rhs) & (bits_of<W> - 1))); };
+
+// 11.8. Compares
+inline constexpr auto eq_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool { return lhs == rhs; };
+
+inline constexpr auto ne_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool { return lhs != rhs; };
+
+inline constexpr auto ltu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
+{ return as_unsigned(lhs) < as_unsigned(rhs); };
+
+inline constexpr auto lt_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
+{ return as_signed(lhs) < as_signed(rhs); };
+
+inline constexpr auto leu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
+{ return as_unsigned(lhs) <= as_unsigned(rhs); };
+
+inline constexpr auto le_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
+{ return as_signed(lhs) <= as_signed(rhs); };
+
+inline constexpr auto gtu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
+{ return as_unsigned(lhs) > as_unsigned(rhs); };
+
+inline constexpr auto gt_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
+{ return as_signed(lhs) > as_signed(rhs); };
+
+// 11.9. Min/max
+inline constexpr auto minu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return as_unsigned(lhs) < as_unsigned(rhs) ? lhs : rhs; };
+
+inline constexpr auto min_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return as_signed(lhs) < as_signed(rhs) ? lhs : rhs; };
+
+inline constexpr auto maxu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return as_unsigned(lhs) > as_unsigned(rhs) ? lhs : rhs; };
+
+inline constexpr auto max_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return as_signed(lhs) > as_signed(rhs) ? lhs : rhs; };
+
+// 11.10. Single-width multiply: the low half of the product is the same for signed and unsigned operands, the high
+// half comes from the product in twice the width
+inline constexpr auto mul_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>(wrapping(lhs) * wrapping(rhs)); };
+
+inline constexpr auto mulh_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>((widen_signed(as_signed(lhs)) * widen_signed(as_signed(rhs))) >> bits_of<T>); };
+
+inline constexpr auto mulhu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{
+    using W = uint_t<2 * bits_of<T>>;
+    return static_cast<T>((static_cast<W>(as_unsigned(lhs)) * static_cast<W>(as_unsigned(rhs))) >> bits_of<T>);
 };
 
-inline constexpr uint64_t mulh_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-    if (sew == SewType::sew_64)
-    {
-        auto const product = static_cast<int128_t>(static_cast<int64_t>(lhs)) * static_cast<int64_t>(rhs);
-        return static_cast<uint64_t>(product >> 64);
-    }
-    return (static_cast<int64_t>(lhs) * static_cast<int64_t>(rhs)) >> to_underlying(sew);
-};
+inline constexpr auto mulhsu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return static_cast<T>((widen_signed(as_signed(lhs)) * widen_signed(as_unsigned(rhs))) >> bits_of<T>); };
 
-inline constexpr uint64_t mulhu_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-    if (sew == SewType::sew_64)
-    {
-        return static_cast<uint64_t>((static_cast<uint128_t>(lhs) * rhs) >> 64);
-    }
-    return (lhs * rhs) >> to_underlying(sew);
-};
+// 11.11. Divide: division by zero and the signed overflow (min / -1) have defined results, and no trap
+inline constexpr auto divu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return rhs == 0 ? static_cast<T>(~unsigned_t<T>{ 0 }) : static_cast<T>(as_unsigned(lhs) / as_unsigned(rhs)); };
 
-inline constexpr uint64_t mulhsu_int(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto div_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    if (sew == SewType::sew_64)
-    {
-        auto const product = static_cast<int128_t>(static_cast<int64_t>(lhs)) * static_cast<int128_t>(rhs);
-        return static_cast<uint64_t>(product >> 64);
-    }
-    // rhs is sign extended when read from the vector register, so mask it off again
-    return (lhs * (rhs & get_n_bit_mask(to_underlying(sew)))) >> to_underlying(sew);
-};
-
-/* 11.11. Vector Integer Divide Instructions */
-inline constexpr uint64_t divu_int(uint64_t const lhs, uint64_t const rhs)
-{
-    // Divide by zero case
     if (rhs == 0)
     {
-        return -1;
+        return static_cast<T>(~unsigned_t<T>{ 0 });
     }
-    return lhs / rhs;
-};
-
-inline constexpr uint64_t div_int(uint64_t const lhs, uint64_t const rhs)
-{
-    // Divide by zero case
-    if (rhs == 0)
-    {
-        return -1;
-    }
-
-    // Overflow case
-    if ((static_cast<int64_t>(lhs) == std::numeric_limits<int64_t>::min()) && (static_cast<int64_t>(rhs) == -1))
+    if (as_signed(lhs) == std::numeric_limits<signed_t<T>>::min() && as_signed(rhs) == -1)
     {
         return lhs;
     }
-    return static_cast<int64_t>(lhs) / static_cast<int64_t>(rhs);
+    return static_cast<T>(as_signed(lhs) / as_signed(rhs));
 };
 
-inline constexpr uint64_t remu_int(uint64_t const lhs, uint64_t const rhs)
+inline constexpr auto remu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
+{ return rhs == 0 ? lhs : static_cast<T>(as_unsigned(lhs) % as_unsigned(rhs)); };
+
+inline constexpr auto rem_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    // Divide by zero case
     if (rhs == 0)
     {
         return lhs;
     }
-    return lhs % rhs;
-};
-
-inline constexpr uint64_t rem_int(uint64_t const lhs, uint64_t const rhs)
-{
-    // Divide by zero case
-    if (rhs == 0)
-    {
-        return lhs;
-    }
-    // Overflow case
-    if ((static_cast<int64_t>(lhs) == std::numeric_limits<int64_t>::min()) && (static_cast<int64_t>(rhs) == -1))
+    if (as_signed(lhs) == std::numeric_limits<signed_t<T>>::min() && as_signed(rhs) == -1)
     {
         return 0;
     }
-    return static_cast<int64_t>(lhs) % static_cast<int64_t>(rhs);
+    return static_cast<T>(as_signed(lhs) % as_signed(rhs));
 };
 
-inline constexpr uint64_t macc(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator)
+// 11.12. Widening multiply: the product of the extended operands. vwmulsu: lhs signed, rhs unsigned
+inline constexpr auto wmul_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
+{ return static_cast<wider_t<T>>(wrapping(static_cast<wider_t<T>>(lhs)) * wrapping(static_cast<wider_t<T>>(rhs))); };
+
+inline constexpr auto wmulsu_int = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
+{ return static_cast<wider_t<T>>(widen_signed(as_signed(lhs)) * widen_signed(as_unsigned(rhs))); };
+
+// 11.13. Single-width multiply-add (lhs: vs1 or the scalar, rhs: vs2, accumulator: vd)
+inline constexpr auto macc = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
+{ return static_cast<T>(wrapping(accumulator) + (wrapping(lhs) * wrapping(rhs))); };
+
+inline constexpr auto nmsac = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
+{ return static_cast<T>(wrapping(accumulator) - (wrapping(lhs) * wrapping(rhs))); };
+
+inline constexpr auto madd = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
+{ return static_cast<T>(wrapping(rhs) + (wrapping(lhs) * wrapping(accumulator))); };
+
+inline constexpr auto nmsub = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
+{ return static_cast<T>(wrapping(rhs) - (wrapping(lhs) * wrapping(accumulator))); };
+
+// 11.14. Widening multiply-add. vwmaccsu: lhs signed, rhs unsigned; vwmaccus: lhs unsigned, rhs signed
+inline constexpr auto wmacc = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                             OpContext &ctx) -> wider_t<T>
+{ return static_cast<wider_t<T>>(wrapping(accumulator) + wrapping(wmul_int(lhs, rhs, ctx))); };
+
+inline constexpr auto wmaccsu = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                               OpContext &) -> wider_t<T>
 {
-    return accumulator + (lhs * rhs);
-}
-
-inline constexpr uint64_t maccsu(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator, SewType const sew)
-{
-    // rhs is sign extended when read from the vector register, so mask it off again
-    return accumulator + (lhs * (rhs & get_n_bit_mask(to_underlying(sew))));
-}
-
-inline constexpr uint64_t maccus(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator, SewType const sew)
-{
-    // lhs is sign extended when read from the vector register, so mask it off again
-    return accumulator + ((lhs & get_n_bit_mask(to_underlying(sew))) * rhs);
-}
-
-inline constexpr uint64_t nmsac(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator)
-{
-    return accumulator - (lhs * rhs);
-}
-
-inline constexpr uint64_t madd(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator)
-{
-    return rhs + (lhs * accumulator);
-}
-
-inline constexpr uint64_t nmsub(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator)
-{
-    return rhs - (lhs * accumulator);
-}
-
-// 12. Vector Fixed-Point Arithmetic Instructions
-
-// Helpers
-
-/**
- * @brief Saturates a value to the nearest sew bit boundary
- */
-inline constexpr int64_t saturate_boundary_signed(int64_t value, uint8_t sew)
-{
-    // E.g. 8 bit:
-    // Upper bound = 0111 1111
-    // Lower bound = 1000 0000
-    // Lower bound is extended to 64 bit, so just AND -1 with the inverted upper bound
-    int64_t upper_bound = get_n_bit_mask(sew - 1);
-    int64_t lower_bound = -1_i64 & (~upper_bound);
-    return std::clamp(value, lower_bound, upper_bound);
-}
-
-/**
- * @brief Saturates a value to the unsigned sew bit boundary
- */
-inline constexpr uint64_t saturate_boundary_unsigned(uint64_t value, uint8_t sew)
-{
-    auto upper_bound = get_n_bit_mask(sew);
-    return (value <= upper_bound) ? value : upper_bound;
-}
-
-inline constexpr SatResult sadd(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-
-    uint64_t const res = lhs + rhs;
-    auto msb_lhs = msb_is_set(lhs, to_underlying(sew));
-    auto msb_rhs = msb_is_set(rhs, to_underlying(sew));
-    auto msb_res = msb_is_set(res, to_underlying(sew));
-
-    if (msb_lhs && msb_rhs && !msb_res)
-    {
-        // Negative overflow
-        return { get_min_signed(to_underlying(sew)), true };
-    }
-
-    if (!msb_lhs && !msb_rhs && msb_res)
-    {
-        // Positive overflow
-        return { get_n_bit_mask(to_underlying(sew) - 1), true };
-    }
-
-    return { res, false };
+    auto const product = widen_signed(as_signed(lhs)) * widen_signed(as_unsigned(rhs));
+    return static_cast<wider_t<T>>(wrapping(accumulator) + wrapping(product));
 };
 
-inline constexpr SatResult saddu(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto wmaccus = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                               OpContext &) -> wider_t<T>
 {
-
-    auto const sew_mask = get_n_bit_mask(to_underlying(sew));
-    uint64_t const res = (lhs + rhs) & sew_mask;
-    auto const sat = res < lhs;
-    // If saturating, OR result with sew mask, otherwise with 0
-    return { res | (sat * sew_mask), sat };
+    auto const product = widen_signed(as_unsigned(lhs)) * widen_signed(as_signed(rhs));
+    return static_cast<wider_t<T>>(wrapping(accumulator) + wrapping(product));
 };
 
-inline constexpr SatResult ssub(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+// --- 12. Vector Fixed-Point Arithmetic Instructions ---
+
+// Clamps value (of a wider type) to the range of T, and records whether it had to
+template <typename T, typename W>
+inline constexpr auto saturate(W const value, OpContext &ctx) -> T
 {
-    // Unsigned, as the signed subtraction overflows at SEW = 64
-    uint64_t const res = lhs - rhs;
-    auto msb_lhs = msb_is_set(lhs, to_underlying(sew));
-    auto msb_rhs = msb_is_set(rhs, to_underlying(sew));
-    auto msb_res = msb_is_set(res, to_underlying(sew));
-
-    if (msb_lhs && !msb_rhs && !msb_res)
-    {
-        // Negative overflow
-        return { get_min_signed(to_underlying(sew)), true };
-    }
-
-    if (!msb_lhs && msb_rhs && msb_res)
-    {
-        // Positive overflow
-        return { get_n_bit_mask(to_underlying(sew) - 1), true };
-    }
-
-    return { res, false };
-};
-
-inline constexpr SatResult ssubu(uint64_t const lhs, uint64_t const rhs, SewType const sew)
-{
-    auto const sew_mask = get_n_bit_mask(to_underlying(sew));
-    auto const res = (lhs - rhs) & sew_mask;
-    auto const sat = res > lhs;
-    // If saturating, sat - 1 is 0, so result is clamped to 0
-    // If not saturating, sat - 1 is -1 (all ones), so result stays the same
-    return { res & (sat - 1), sat };
-};
-
-/* 12.2. Vector Single-Width Averaging Add and Subtract */
+    constexpr auto min = static_cast<W>(std::numeric_limits<T>::min());
+    constexpr auto max = static_cast<W>(std::numeric_limits<T>::max());
+    // Without branches, so that the element loops still vectorize
+    auto const clamped = std::clamp(value, min, max);
+    ctx.saturated |= clamped != value;
+    return static_cast<T>(clamped);
+}
 
 /**
  * @brief Shifts value right by d bits and rounds according to vxrm (spec 3.8, roundoff_unsigned/signed).
  *
- * T is the type of the value (signed for an arithmetic shift), U the unsigned type of the same width, which the
- * bit tests use. d must be smaller than the width of T.
+ * The shift is arithmetic for a signed T. d must be smaller than the width of T.
  */
-template <typename T, typename U>
-inline constexpr T roundoff(T const value, unsigned const d, FPRoundingMode const rounding_mode)
+template <typename T>
+inline constexpr auto roundoff(T const value, unsigned const d, FPRoundingMode const rounding_mode) -> T
 {
     if (d == 0)
     {
         return value;
     }
+    using U = unsigned_t<T>;
     auto const bits = static_cast<U>(value);
     U const one = 1;
     bool const guard = static_cast<bool>((bits >> (d - 1)) & one); // v[d-1]
     bool const lsb = static_cast<bool>((bits >> d) & one);         // v[d]
     bool const sticky = (bits & ((one << (d - 1)) - one)) != 0;    // v[d-2:0] != 0
 
-    bool increment = false;
-    switch (rounding_mode)
-    {
-    case FPRoundingMode::rnu:
-        increment = guard;
-        break;
-    case FPRoundingMode::rne:
-        increment = guard && (sticky || lsb);
-        break;
-    case FPRoundingMode::rdn:
-        break;
-    case FPRoundingMode::rod:
-        increment = !lsb && (guard || sticky);
-        break;
-    }
+    // (rdn truncates.) Without a switch, which would be a branch in every element of the loops
+    bool const increment = (rounding_mode == FPRoundingMode::rnu && guard) ||
+                           (rounding_mode == FPRoundingMode::rne && guard && (sticky || lsb)) ||
+                           (rounding_mode == FPRoundingMode::rod && !lsb && (guard || sticky));
     return static_cast<T>((value >> d) + static_cast<T>(increment));
 }
 
-inline constexpr uint64_t roundoff_unsigned(uint64_t const value, uint8_t const rounding_bits,
-                                            FPRoundingMode const rounding_mode)
+// 12.1. Saturating add/subtract, computed in twice the width
+// The unsigned ones in SEW bits with the overflow test, which compilers map to saturating vector instructions
+inline constexpr auto saddu = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
 {
-    return roundoff<uint64_t, uint64_t>(value, rounding_bits, rounding_mode);
-}
-
-inline constexpr int64_t roundoff_signed(int64_t const value, uint8_t const rounding_bits,
-                                         FPRoundingMode const rounding_mode)
-{
-    return roundoff<int64_t, uint64_t>(value, rounding_bits, rounding_mode);
-}
-
-// The averaging operations need one bit more than SEW for the sum or difference. Operands of SEW < 64 are sign
-// (or zero) extended to 64 bits, so 64 bits are enough, SEW = 64 needs 128 bits. The result is (sum >> 1), so it
-// fits SEW bits again. `sew` is a constant in every instantiation of the iterators.
-
-inline constexpr uint64_t aadd(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                               FPRoundingMode const rounding_mode)
-{
-    if (sew == SewType::sew_64)
-    {
-        auto const res = static_cast<int128_t>(static_cast<int64_t>(lhs)) + static_cast<int64_t>(rhs);
-        return static_cast<uint64_t>(roundoff<int128_t, uint128_t>(res, 1, rounding_mode));
-    }
-    return roundoff_signed(static_cast<int64_t>(lhs + rhs), 1, rounding_mode);
+    auto const sum = static_cast<unsigned_t<T>>(as_unsigned(lhs) + as_unsigned(rhs));
+    bool const overflow = sum < as_unsigned(lhs);
+    ctx.saturated |= overflow;
+    return static_cast<T>(overflow ? std::numeric_limits<unsigned_t<T>>::max() : sum);
 };
 
-inline constexpr uint64_t aaddu(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                                FPRoundingMode const rounding_mode)
+inline constexpr auto sadd = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(saturate<signed_t<T>>(widen_signed(as_signed(lhs)) + widen_signed(as_signed(rhs)), ctx)); };
+
+inline constexpr auto ssubu = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
 {
-    if (sew == SewType::sew_64)
-    {
-        auto const res = static_cast<uint128_t>(lhs) + rhs;
-        return static_cast<uint64_t>(roundoff<uint128_t, uint128_t>(res, 1, rounding_mode));
-    }
-    return roundoff_unsigned(lhs + rhs, 1, rounding_mode);
+    bool const underflow = as_unsigned(lhs) < as_unsigned(rhs);
+    ctx.saturated |= underflow;
+    return static_cast<T>(underflow ? 0 : as_unsigned(lhs) - as_unsigned(rhs));
 };
 
-inline constexpr uint64_t asub(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                               FPRoundingMode const rounding_mode)
+inline constexpr auto ssub = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(saturate<signed_t<T>>(widen_signed(as_signed(lhs)) - widen_signed(as_signed(rhs)), ctx)); };
+
+// 12.2. Averaging add/subtract: the sum or difference needs SEW + 1 bits, the result (>> 1) fits SEW bits again
+inline constexpr auto aaddu = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(roundoff(widen_signed(as_unsigned(lhs)) + widen_signed(as_unsigned(rhs)), 1, ctx.vxrm)); };
+
+inline constexpr auto aadd = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(roundoff(widen_signed(as_signed(lhs)) + widen_signed(as_signed(rhs)), 1, ctx.vxrm)); };
+
+inline constexpr auto asubu = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(roundoff(widen_signed(as_unsigned(lhs)) - widen_signed(as_unsigned(rhs)), 1, ctx.vxrm)); };
+
+inline constexpr auto asub = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(roundoff(widen_signed(as_signed(lhs)) - widen_signed(as_signed(rhs)), 1, ctx.vxrm)); };
+
+// 12.3. Fractional multiply with rounding and saturation: (lhs * rhs) >> (SEW - 1), which only exceeds the range of
+// T for min * min
+inline constexpr auto smul = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
 {
-    if (sew == SewType::sew_64)
-    {
-        auto const res = static_cast<int128_t>(static_cast<int64_t>(lhs)) - static_cast<int64_t>(rhs);
-        return static_cast<uint64_t>(roundoff<int128_t, uint128_t>(res, 1, rounding_mode));
-    }
-    return roundoff_signed(static_cast<int64_t>(lhs - rhs), 1, rounding_mode);
+    auto const product = widen_signed(as_signed(lhs)) * widen_signed(as_signed(rhs));
+    return static_cast<T>(saturate<signed_t<T>>(roundoff(product, bits_of<T> - 1, ctx.vxrm), ctx));
 };
 
-inline constexpr uint64_t asubu(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                                FPRoundingMode const rounding_mode)
+// 12.4. Scaling shifts
+inline constexpr auto ssrl = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(roundoff(as_unsigned(lhs), shift_amount(rhs), ctx.vxrm)); };
+
+inline constexpr auto ssra = []<typename T>(T const lhs, T const rhs, OpContext &ctx) -> T
+{ return static_cast<T>(roundoff(as_signed(lhs), shift_amount(rhs), ctx.vxrm)); };
+
+// 12.5. Narrowing clips: lhs is 2 * SEW wide, the shift amount the low log2(2 * SEW) bits of rhs
+inline constexpr auto clipu = []<typename W>(W const lhs, narrower_t<W> const rhs, OpContext &ctx) -> narrower_t<W>
 {
-    if (sew == SewType::sew_64)
-    {
-        // The difference may be negative: compute it as a signed 65 bit value, the low SEW bits of the result
-        // are the same for an arithmetic and a logical shift
-        auto const res = static_cast<int128_t>(lhs) - static_cast<int128_t>(rhs);
-        return static_cast<uint64_t>(roundoff<int128_t, uint128_t>(res, 1, rounding_mode));
-    }
-    return roundoff_unsigned(lhs - rhs, 1, rounding_mode);
+    auto const shifted = roundoff(as_unsigned(lhs), as_unsigned(rhs) & (bits_of<W> - 1), ctx.vxrm);
+    return static_cast<narrower_t<W>>(saturate<uint_t<bits_of<W> / 2>>(shifted, ctx));
 };
 
-/* 12.3. Vector Single-Width Fractional Multiply with Rounding and Saturation */
-inline constexpr SatResult smul(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                                FPRoundingMode const rounding_mode)
+inline constexpr auto clip = []<typename W>(W const lhs, narrower_t<W> const rhs, OpContext &ctx) -> narrower_t<W>
 {
-    if (sew == SewType::sew_64)
-    {
-        // The 128 bit product, shifted right by 63, can only exceed the int64_t range for INT64_MIN * INT64_MIN
-        auto const product = static_cast<int128_t>(static_cast<int64_t>(lhs)) * static_cast<int64_t>(rhs);
-        auto const res = roundoff<int128_t, uint128_t>(product, 63, rounding_mode);
-        auto constexpr max = static_cast<int128_t>(std::numeric_limits<int64_t>::max());
-        auto constexpr min = static_cast<int128_t>(std::numeric_limits<int64_t>::min());
-        auto const clamped_res = std::clamp(res, min, max);
-        return { static_cast<uint64_t>(clamped_res), clamped_res != res };
-    }
-    auto res = (static_cast<int64_t>(lhs) * static_cast<int64_t>(rhs));
-    res = roundoff_signed(res, to_underlying(sew) - 1, rounding_mode);
-    auto const clamped_res = saturate_boundary_signed(res, to_underlying(sew));
-    return { static_cast<uint64_t>(clamped_res), clamped_res != res };
+    auto const shifted = roundoff(as_signed(lhs), as_unsigned(rhs) & (bits_of<W> - 1), ctx.vxrm);
+    return static_cast<narrower_t<W>>(saturate<int_t<bits_of<W> / 2>>(shifted, ctx));
 };
 
-/* 12.4. Vector Single-Width Scaling Shift Instructions */
-inline constexpr uint64_t ssrl(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                               FPRoundingMode const rounding_mode)
-{
-    // Masking with sew - 1 will provide a bitmask that only uses the lower lg2(SEW) bits.
-    auto shiftamount = rhs & (to_underlying(sew) - 1);
-    return roundoff_unsigned(lhs, shiftamount, rounding_mode);
-};
+// --- 15.1. Vector Mask-Register Logical Instructions (the operands are mask bits) ---
 
-inline constexpr uint64_t ssra(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                               FPRoundingMode const rounding_mode)
-{
-    // Masking with sew - 1 will provide a bitmask that only uses the lower lg2(SEW) bits.
-    auto shiftamount = rhs & (to_underlying(sew) - 1);
-    return roundoff_signed(lhs, shiftamount, rounding_mode);
-};
+inline constexpr auto and_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return lhs && rhs; };
+inline constexpr auto nand_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return !(lhs && rhs); };
+inline constexpr auto andn_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return lhs && !rhs; };
+inline constexpr auto xor_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return lhs != rhs; };
+inline constexpr auto or_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return lhs || rhs; };
+inline constexpr auto nor_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return !(lhs || rhs); };
+inline constexpr auto orn_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return lhs || !rhs; };
+inline constexpr auto xnor_mask = [](bool const lhs, bool const rhs, OpContext &) -> bool { return lhs == rhs; };
 
-/* 12.5. Vector Narrowing Fixed-Point Clip Instructions */
-
-inline constexpr SatResult clip(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                                FPRoundingMode const rounding_mode)
-{
-    // SEW is already doubled in the iterator (narrowing_sat_..._iterate())
-    auto shiftamount = rhs & (to_underlying(sew) - 1);
-    auto res = roundoff_signed(lhs, shiftamount, rounding_mode);
-    auto clamped_res = saturate_boundary_signed(res, to_underlying(sew) >> 1);
-    return { static_cast<uint64_t>(clamped_res), clamped_res != res };
-};
-
-inline constexpr SatResult clipu(uint64_t const lhs, uint64_t const rhs, SewType const sew,
-                                 FPRoundingMode const rounding_mode)
-{
-    auto shiftamount = rhs & (to_underlying(sew) - 1);
-    auto res = roundoff_unsigned(lhs, shiftamount, rounding_mode);
-    auto clamped_res = saturate_boundary_unsigned(res, to_underlying(sew) >> 1);
-    return { clamped_res, clamped_res != res };
-};
-
-// 15. Vector Mask Instructions
-// 15.1. Vector Mask-Register Logical Instructions
-inline constexpr Bit and_mask(Bit lhs, Bit rhs)
-{
-    return lhs && rhs;
-}
-
-inline constexpr Bit nand_mask(Bit lhs, Bit rhs)
-{
-    return !(lhs && rhs);
-}
-
-inline constexpr Bit andn_mask(Bit lhs, Bit rhs)
-{
-    return lhs && (!rhs);
-}
-
-inline constexpr Bit xor_mask(Bit lhs, Bit rhs)
-{
-    return lhs != rhs;
-}
-
-inline constexpr Bit or_mask(Bit lhs, Bit rhs)
-{
-    return lhs || rhs;
-}
-
-inline constexpr Bit nor_mask(Bit lhs, Bit rhs)
-{
-    return !(lhs || rhs);
-}
-
-inline constexpr Bit orn_mask(Bit lhs, Bit rhs)
-{
-    return lhs || (!rhs);
-}
-
-inline constexpr Bit xnor_mask(Bit lhs, Bit rhs)
-{
-    return lhs == rhs;
-}
+// --- 13. Vector Floating-Point Instructions ---
+// T is the unsigned integer type of the SEW bits (uint16_t, uint32_t, uint64_t for f16, f32, f64).
 
 /*
 ============================================================================================================
@@ -695,1049 +481,935 @@ Copyright (c) 2017-2018 Group of Computer Architecture, University of Bremen <ri
 Copyright (c) 2022-2023 Intitute for Complex Systems, Johannes Kepler University Linz <ics-office@jku.at>
 ============================================================================================================
 */
-inline constexpr uint64_t add_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto add_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_add(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_add(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_add(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_add(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_add(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_add(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t sub_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto sub_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_sub(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_sub(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_sub(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_sub(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_sub(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_sub(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t rsub_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto rsub_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_sub(f16(rhs), f16(lhs)).v;
-        break;
-    case 32:
-        return f32_sub(f32(rhs), f32(lhs)).v;
-        break;
-    case 64:
-        return f64_sub(f64(rhs), f64(lhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_sub(f16(rhs), f16(lhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_sub(f32(rhs), f32(lhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_sub(f64(rhs), f64(lhs)).v);
+    }
 };
 
-inline constexpr uint64_t wadd_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto wadd_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_add(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v;
-        break;
-    case 32:
-        return f64_add(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(f32_add(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f64_add(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v);
+    }
 };
 
-inline constexpr uint64_t wsub_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto wsub_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_sub(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v;
-        break;
-    case 32:
-        return f64_sub(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(f32_sub(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f64_sub(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v);
+    }
 };
 
-inline constexpr uint64_t wadd_w_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto wadd_w_float = []<typename T>(wider_t<T> const lhs, T const rhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_add(f32(lhs), f16_to_f32(f16(rhs))).v;
-        break;
-    case 32:
-        return f64_add(f64(lhs), f32_to_f64(f32(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(f32_add(f32(lhs), f16_to_f32(f16(rhs))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f64_add(f64(lhs), f32_to_f64(f32(rhs))).v);
+    }
 };
 
-inline constexpr uint64_t wsub_w_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto wsub_w_float = []<typename T>(wider_t<T> const lhs, T const rhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_sub(f32(lhs), f16_to_f32(f16(rhs))).v;
-        break;
-    case 32:
-        return f64_sub(f64(lhs), f32_to_f64(f32(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(f32_sub(f32(lhs), f16_to_f32(f16(rhs))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f64_sub(f64(lhs), f32_to_f64(f32(rhs))).v);
+    }
 };
 
 /* 13.4. Vector Single-Width Floating-Point Multiply/Divide Instructions */
-inline constexpr uint64_t mul_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto mul_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mul(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_mul(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_mul(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mul(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mul(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mul(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t div_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto div_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_div(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_div(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_div(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_div(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_div(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_div(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t rdiv_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto rdiv_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_div(f16(rhs), f16(lhs)).v;
-        break;
-    case 32:
-        return f32_div(f32(rhs), f32(lhs)).v;
-        break;
-    case 64:
-        return f64_div(f64(rhs), f64(lhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_div(f16(rhs), f16(lhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_div(f32(rhs), f32(lhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_div(f64(rhs), f64(lhs)).v);
+    }
 };
 
 /* 13.5. Vector Widening Floating-Point Multiply */
-inline constexpr uint64_t wmul_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto wmul_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_mul(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v;
-        break;
-    case 32:
-        return f64_mul(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(f32_mul(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f64_mul(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs))).v);
+    }
 };
 
 /* 13.6. Vector Single-Width Floating-Point Fused Multiply-Add Instructions */
-inline constexpr uint64_t macc_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                     SewType const sew)
+inline constexpr auto macc_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(lhs), f16(rhs), f16(accumulator)).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(lhs), f32(rhs), f32(accumulator)).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(lhs), f64(rhs), f64(accumulator)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(lhs), f16(rhs), f16(accumulator)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(lhs), f32(rhs), f32(accumulator)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(lhs), f64(rhs), f64(accumulator)).v);
+    }
 };
 
-inline constexpr uint64_t nmacc_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                      SewType const sew)
+inline constexpr auto nmacc_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(lhs), f16_neg(f16(rhs)), f16_neg(f16(accumulator))).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(lhs), f32_neg(f32(rhs)), f32_neg(f32(accumulator))).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64_neg(f64(accumulator))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(lhs), f16_neg(f16(rhs)), f16_neg(f16(accumulator))).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(lhs), f32_neg(f32(rhs)), f32_neg(f32(accumulator))).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64_neg(f64(accumulator))).v);
+    }
 };
 
-inline constexpr uint64_t msac_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                     SewType const sew)
+inline constexpr auto msac_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(lhs), f16(rhs), f16_neg(f16(accumulator))).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(lhs), f32(rhs), f32_neg(f32(accumulator))).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(lhs), f64(rhs), f64_neg(f64(accumulator))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(lhs), f16(rhs), f16_neg(f16(accumulator))).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(lhs), f32(rhs), f32_neg(f32(accumulator))).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(lhs), f64(rhs), f64_neg(f64(accumulator))).v);
+    }
 };
 
-inline constexpr uint64_t nmsac_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                      SewType const sew)
+inline constexpr auto nmsac_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(lhs), f16_neg(f16(rhs)), f16(accumulator)).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(lhs), f32_neg(f32(rhs)), f32(accumulator)).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64(accumulator)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(lhs), f16_neg(f16(rhs)), f16(accumulator)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(lhs), f32_neg(f32(rhs)), f32(accumulator)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(lhs), f64_neg(f64(rhs)), f64(accumulator)).v);
+    }
 };
 
-inline constexpr uint64_t madd_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                     SewType const sew)
+inline constexpr auto madd_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(accumulator), f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(accumulator), f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(accumulator), f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(accumulator), f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(accumulator), f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(accumulator), f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t nmadd_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                      SewType const sew)
+inline constexpr auto nmadd_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(accumulator), f16_neg(f16(lhs)), f16_neg(f16(rhs))).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(accumulator), f32_neg(f32(lhs)), f32_neg(f32(rhs))).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64_neg(f64(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(accumulator), f16_neg(f16(lhs)), f16_neg(f16(rhs))).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(accumulator), f32_neg(f32(lhs)), f32_neg(f32(rhs))).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64_neg(f64(rhs))).v);
+    }
 };
 
-inline constexpr uint64_t msub_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                     SewType const sew)
+inline constexpr auto msub_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(accumulator), f16(lhs), f16_neg(f16(rhs))).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(accumulator), f32(lhs), f32_neg(f32(rhs))).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(accumulator), f64(lhs), f64_neg(f64(rhs))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(accumulator), f16(lhs), f16_neg(f16(rhs))).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(accumulator), f32(lhs), f32_neg(f32(rhs))).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(accumulator), f64(lhs), f64_neg(f64(rhs))).v);
+    }
 };
 
-inline constexpr uint64_t nmsub_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                      SewType const sew)
+inline constexpr auto nmsub_float = []<typename T>(T const lhs, T const rhs, T const accumulator, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_mulAdd(f16(accumulator), f16_neg(f16(lhs)), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_mulAdd(f32(accumulator), f32_neg(f32(lhs)), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_mulAdd(f16(accumulator), f16_neg(f16(lhs)), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_mulAdd(f32(accumulator), f32_neg(f32(lhs)), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_mulAdd(f64(accumulator), f64_neg(f64(lhs)), f64(rhs)).v);
+    }
 };
 
 /* 13.7. Vector Widening Floating-Point Fused Multiply-Add Instructions */
-inline constexpr uint64_t wmacc_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                      SewType const sew)
+inline constexpr auto wmacc_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                                   OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs)), f32(accumulator)).v;
-        break;
-    case 32:
-        return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64(accumulator)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs)), f32(accumulator)).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64(accumulator)).v);
+    }
 };
 
-inline constexpr uint64_t wnmacc_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                       SewType const sew)
+inline constexpr auto wnmacc_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                                    OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16_neg(f16(rhs))), f32_neg(f32(accumulator))).v;
-        break;
-    case 32:
-        return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64_neg(f64(accumulator))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(
+            f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16_neg(f16(rhs))), f32_neg(f32(accumulator))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(
+            f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64_neg(f64(accumulator))).v);
+    }
 };
 
-inline constexpr uint64_t wmsac_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                      SewType const sew)
+inline constexpr auto wmsac_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                                   OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs)), f32_neg(f32(accumulator))).v;
-        break;
-    case 32:
-        return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64_neg(f64(accumulator))).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(
+            f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16(rhs)), f32_neg(f32(accumulator))).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(
+            f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32(rhs)), f64_neg(f64(accumulator))).v);
+    }
 };
 
-inline constexpr uint64_t wnmsac_float(uint64_t const lhs, uint64_t const rhs, uint64_t const accumulator,
-                                       SewType const sew)
+inline constexpr auto wnmsac_float = []<typename T>(T const lhs, T const rhs, wider_t<T> const accumulator,
+                                                    OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16_neg(f16(rhs))), f32(accumulator)).v;
-        break;
-    case 32:
-        return f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64(accumulator)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<wider_t<T>>(
+            f32_mulAdd(f16_to_f32(f16(lhs)), f16_to_f32(f16_neg(f16(rhs))), f32(accumulator)).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(
+            f64_mulAdd(f32_to_f64(f32(lhs)), f32_to_f64(f32_neg(f32(rhs))), f64(accumulator)).v);
+    }
 };
 
 /* 13.8. Vector Floating-Point Square-Root Instruction */
-inline constexpr uint64_t sqrt_float(uint64_t const lhs, SewType const sew)
+inline constexpr auto sqrt_float = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_sqrt(f16(lhs)).v;
-        break;
-    case 32:
-        return f32_sqrt(f32(lhs)).v;
-        break;
-    case 64:
-        return f64_sqrt(f64(lhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_sqrt(f16(lhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_sqrt(f32(lhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_sqrt(f64(lhs)).v);
+    }
 };
 
 /* 13.9. Vector Floating-Point Reciprocal Square-Root Estimate Instruction */
-inline constexpr uint64_t rsqrt7_float(uint64_t const lhs, SewType const sew)
+inline constexpr auto rsqrt7_float = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_rsqrte7(f16(lhs)).v;
-        break;
-    case 32:
-        return f32_rsqrte7(f32(lhs)).v;
-        break;
-    case 64:
-        return f64_rsqrte7(f64(lhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_rsqrte7(f16(lhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_rsqrte7(f32(lhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_rsqrte7(f64(lhs)).v);
+    }
 };
 
 /* 13.10. Vector Floating-Point Reciprocal Estimate Instruction */
-inline constexpr uint64_t rec7_float(uint64_t const lhs, SewType const sew)
+inline constexpr auto rec7_float = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_recip7(f16(lhs)).v;
-        break;
-    case 32:
-        return f32_recip7(f32(lhs)).v;
-        break;
-    case 64:
-        return f64_recip7(f64(lhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_recip7(f16(lhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_recip7(f32(lhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_recip7(f64(lhs)).v);
+    }
 };
 
 /* 13.11. Vector Floating-Point MIN/MAX Instructions */
-inline constexpr uint64_t min_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto min_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_min(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_min(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_min(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_min(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_min(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_min(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t max_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto max_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_max(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_max(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_max(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_max(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_max(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_max(f64(lhs), f64(rhs)).v);
+    }
 };
+
 /* End 13.11. */
-
 /* 13.12. Vector Floating-Point Sign-Injection Instructions */
-inline constexpr uint64_t sgnj_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto sgnj_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_sgnj(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_sgnj(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_sgnj(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_sgnj(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_sgnj(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_sgnj(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t sgnjn_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto sgnjn_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_sgnjn(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_sgnjn(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_sgnjn(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_sgnjn(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_sgnjn(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_sgnjn(f64(lhs), f64(rhs)).v);
+    }
 };
 
-inline constexpr uint64_t sgnjx_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto sgnjx_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_sgnjx(f16(lhs), f16(rhs)).v;
-        break;
-    case 32:
-        return f32_sgnjx(f32(lhs), f32(rhs)).v;
-        break;
-    case 64:
-        return f64_sgnjx(f64(lhs), f64(rhs)).v;
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(f16_sgnjx(f16(lhs), f16(rhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_sgnjx(f32(lhs), f32(rhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_sgnjx(f64(lhs), f64(rhs)).v);
+    }
 };
+
 /* End 13.12. */
-
 /* 13.13. Vector Floating-Point Compare Instructions */
-inline constexpr Bit eq_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto eq_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_eq(f16(lhs), f16(rhs));
-    case 32:
-        return f32_eq(f32(lhs), f32(rhs));
-    case 64:
-        return f64_eq(f64(lhs), f64(rhs));
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<bool>(f16_eq(f16(lhs), f16(rhs)));
     }
-    return false;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<bool>(f32_eq(f32(lhs), f32(rhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<bool>(f64_eq(f64(lhs), f64(rhs)));
+    }
 };
 
-inline constexpr Bit ne_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto ne_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return !f16_eq(f16(lhs), f16(rhs));
-    case 32:
-        return !f32_eq(f32(lhs), f32(rhs));
-    case 64:
-        return !f64_eq(f64(lhs), f64(rhs));
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<bool>(!f16_eq(f16(lhs), f16(rhs)));
     }
-    return false;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<bool>(!f32_eq(f32(lhs), f32(rhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<bool>(!f64_eq(f64(lhs), f64(rhs)));
+    }
 };
 
-inline constexpr Bit lt_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto lt_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_lt(f16(lhs), f16(rhs));
-    case 32:
-        return f32_lt(f32(lhs), f32(rhs));
-    case 64:
-        return f64_lt(f64(lhs), f64(rhs));
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<bool>(f16_lt(f16(lhs), f16(rhs)));
     }
-    return false;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<bool>(f32_lt(f32(lhs), f32(rhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<bool>(f64_lt(f64(lhs), f64(rhs)));
+    }
 };
 
-inline constexpr Bit le_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto le_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_le(f16(lhs), f16(rhs));
-    case 32:
-        return f32_le(f32(lhs), f32(rhs));
-    case 64:
-        return f64_le(f64(lhs), f64(rhs));
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<bool>(f16_le(f16(lhs), f16(rhs)));
     }
-    return false;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<bool>(f32_le(f32(lhs), f32(rhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<bool>(f64_le(f64(lhs), f64(rhs)));
+    }
 };
 
-inline constexpr Bit gt_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto gt_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_lt(f16(rhs), f16(lhs));
-    case 32:
-        return f32_lt(f32(rhs), f32(lhs));
-    case 64:
-        return f64_lt(f64(rhs), f64(lhs));
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<bool>(f16_lt(f16(rhs), f16(lhs)));
     }
-    return false;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<bool>(f32_lt(f32(rhs), f32(lhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<bool>(f64_lt(f64(rhs), f64(lhs)));
+    }
 };
 
-inline constexpr Bit ge_float(uint64_t const lhs, uint64_t const rhs, SewType const sew)
+inline constexpr auto ge_float = []<typename T>(T const lhs, T const rhs, OpContext &) -> bool
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_le(f16(rhs), f16(lhs));
-    case 32:
-        return f32_le(f32(rhs), f32(lhs));
-    case 64:
-        return f64_le(f64(rhs), f64(lhs));
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<bool>(f16_le(f16(rhs), f16(lhs)));
     }
-    return false;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<bool>(f32_le(f32(rhs), f32(lhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<bool>(f64_le(f64(rhs), f64(lhs)));
+    }
 };
+
 /* End 13.13. */
-
 /* 13.14. Vector Floating-Point Classify Instruction */
-inline constexpr uint64_t classify_float(uint64_t const lhs, SewType const sew)
+inline constexpr auto classify_float = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return 0 | f16_classify(f16(lhs));
-        break;
-    case 32:
-        return 0 | f32_classify(f32(lhs));
-        break;
-    case 64:
-        return 0 | f64_classify(f64(lhs));
-        break;
-    default:
-        // Unreachable: the instructions check SEW first (is_fp_sew in softvector.cpp)
-        break;
+        return static_cast<T>(0 | f16_classify(f16(lhs)));
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(0 | f32_classify(f32(lhs)));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(0 | f64_classify(f64(lhs)));
+    }
 };
 
 /* 13.17. Single-Width Floating-Point/Integer Type-Convert Instructions */
 // Float to (un)signed int, same width
-inline constexpr uint64_t convert_xu_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_xu_f = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_ui16(f16(lhs), softfloat_roundingMode, true);
-    case 32:
-        return f32_to_ui32(f32(lhs), softfloat_roundingMode, true);
-    case 64:
-        return f64_to_ui64(f64(lhs), softfloat_roundingMode, true);
-    default:
-        break;
+        return static_cast<T>(f16_to_ui16(f16(lhs), softfloat_roundingMode, true));
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_to_ui32(f32(lhs), softfloat_roundingMode, true));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_to_ui64(f64(lhs), softfloat_roundingMode, true));
+    }
 };
 
-inline constexpr uint64_t convert_x_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_x_f = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_i16(f16(lhs), softfloat_roundingMode, true);
-    case 32:
-        return f32_to_i32(f32(lhs), softfloat_roundingMode, true);
-    case 64:
-        return f64_to_i64(f64(lhs), softfloat_roundingMode, true);
-    default:
-        break;
+        return static_cast<T>(f16_to_i16(f16(lhs), softfloat_roundingMode, true));
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_to_i32(f32(lhs), softfloat_roundingMode, true));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_to_i64(f64(lhs), softfloat_roundingMode, true));
+    }
 };
 
-inline constexpr uint64_t convert_rtz_xu_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_rtz_xu_f = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_ui16(f16(lhs), softfloat_round_minMag, true);
-    case 32:
-        return f32_to_ui32(f32(lhs), softfloat_round_minMag, true);
-    case 64:
-        return f64_to_ui64(f64(lhs), softfloat_round_minMag, true);
-    default:
-        break;
+        return static_cast<T>(f16_to_ui16(f16(lhs), softfloat_round_minMag, true));
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_to_ui32(f32(lhs), softfloat_round_minMag, true));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_to_ui64(f64(lhs), softfloat_round_minMag, true));
+    }
 };
 
-inline constexpr uint64_t convert_rtz_x_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_rtz_x_f = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_i16(f16(lhs), softfloat_round_minMag, true);
-    case 32:
-        return f32_to_i32(f32(lhs), softfloat_round_minMag, true);
-    case 64:
-        return f64_to_i64(f64(lhs), softfloat_round_minMag, true);
-    default:
-        break;
+        return static_cast<T>(f16_to_i16(f16(lhs), softfloat_round_minMag, true));
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(f32_to_i32(f32(lhs), softfloat_round_minMag, true));
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(f64_to_i64(f64(lhs), softfloat_round_minMag, true));
+    }
 };
 
 // (Un)signed int to float, same width
-inline constexpr uint64_t convert_f_xu(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_f_xu = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return ui32_to_f16(lhs).v;
-    case 32:
-        return ui32_to_f32(lhs).v;
-    case 64:
-        return ui64_to_f64(lhs).v;
-    default:
-        break;
+        return static_cast<T>(ui32_to_f16(lhs).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(ui32_to_f32(lhs).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(ui64_to_f64(lhs).v);
+    }
 };
 
-inline constexpr uint64_t convert_f_x(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_f_x = []<typename T>(T const lhs, OpContext &) -> T
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return i32_to_f16(static_cast<int16_t>(lhs)).v;
-    case 32:
-        return i32_to_f32(static_cast<int32_t>(lhs)).v;
-    case 64:
-        return i64_to_f64(static_cast<int64_t>(lhs)).v;
-    default:
-        break;
+        return static_cast<T>(i32_to_f16(static_cast<int16_t>(lhs)).v);
     }
-    return 0;
+    else if constexpr (bits_of<T> == 32)
+    {
+        return static_cast<T>(i32_to_f32(static_cast<int32_t>(lhs)).v);
+    }
+    else
+    {
+        static_assert(bits_of<T> == 64);
+        return static_cast<T>(i64_to_f64(static_cast<int64_t>(lhs)).v);
+    }
 };
+
 /* End 13.17. */
-
 /* 13.18. Widening Floating-Point/Integer Type-Convert Instructions */
 // Float to (un)signed int, widening
-inline constexpr uint64_t convert_widening_xu_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_xu_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_ui32(f16(lhs), softfloat_roundingMode, true);
-    case 32:
-        return f32_to_ui64(f32(lhs), softfloat_roundingMode, true);
-    default:
-        break;
+        return static_cast<wider_t<T>>(f16_to_ui32(f16(lhs), softfloat_roundingMode, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f32_to_ui64(f32(lhs), softfloat_roundingMode, true));
+    }
 };
 
-inline constexpr uint64_t convert_widening_x_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_x_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_i32(f16(lhs), softfloat_roundingMode, true);
-    case 32:
-        return f32_to_i64(f32(lhs), softfloat_roundingMode, true);
-    default:
-        break;
+        return static_cast<wider_t<T>>(f16_to_i32(f16(lhs), softfloat_roundingMode, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f32_to_i64(f32(lhs), softfloat_roundingMode, true));
+    }
 };
 
-inline constexpr uint64_t convert_widening_rtz_xu_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_rtz_xu_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_ui32(f16(lhs), softfloat_round_minMag, true);
-    case 32:
-        return f32_to_ui64(f32(lhs), softfloat_round_minMag, true);
-    default:
-        break;
+        return static_cast<wider_t<T>>(f16_to_ui32(f16(lhs), softfloat_round_minMag, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f32_to_ui64(f32(lhs), softfloat_round_minMag, true));
+    }
 };
 
-inline constexpr uint64_t convert_widening_rtz_x_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_rtz_x_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_i32(f16(lhs), softfloat_round_minMag, true);
-    case 32:
-        return f32_to_i64(f32(lhs), softfloat_round_minMag, true);
-    default:
-        break;
+        return static_cast<wider_t<T>>(f16_to_i32(f16(lhs), softfloat_round_minMag, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f32_to_i64(f32(lhs), softfloat_round_minMag, true));
+    }
 };
 
 // (Un)signed int to float, widening
-inline constexpr uint64_t convert_widening_f_xu(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_f_xu = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return ui32_to_f32(lhs).v;
-    case 32:
-        return ui32_to_f64(lhs).v;
-    default:
-        break;
+        return static_cast<wider_t<T>>(ui32_to_f32(lhs).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(ui32_to_f64(lhs).v);
+    }
 };
 
-inline constexpr uint64_t convert_widening_f_x(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_f_x = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return i32_to_f32(static_cast<int16_t>(lhs)).v;
-    case 32:
-        return i32_to_f64(static_cast<int32_t>(lhs)).v;
-    default:
-        break;
+        return static_cast<wider_t<T>>(i32_to_f32(static_cast<int16_t>(lhs)).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(i32_to_f64(static_cast<int32_t>(lhs)).v);
+    }
 };
 
 // Float to float, widening
-inline constexpr uint64_t convert_widening_f_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_widening_f_f = []<typename T>(T const lhs, OpContext &) -> wider_t<T>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<T> == 16)
     {
-    case 16:
-        return f16_to_f32(f16(lhs)).v;
-    case 32:
-        return f32_to_f64(f32(lhs)).v;
-    default:
-        break;
+        return static_cast<wider_t<T>>(f16_to_f32(f16(lhs)).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<T> == 32);
+        return static_cast<wider_t<T>>(f32_to_f64(f32(lhs)).v);
+    }
 };
-/* End 13.18. */
 
+/* End 13.18. */
 /* 13.19. Narrowing Floating-Point/Integer Type-Convert Instructions */
 // Float to (un)signed int, narrowing
-inline constexpr uint64_t convert_narrowing_xu_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_xu_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return f32_to_ui16(f32(lhs), softfloat_roundingMode, true);
-    case 32:
-        return f64_to_ui32(f64(lhs), softfloat_roundingMode, true);
-    default:
-        break;
+        return static_cast<narrower_t<W>>(f32_to_ui16(f32(lhs), softfloat_roundingMode, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(f64_to_ui32(f64(lhs), softfloat_roundingMode, true));
+    }
 };
 
-inline constexpr uint64_t convert_narrowing_x_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_x_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return f32_to_i16(f32(lhs), softfloat_roundingMode, true);
-    case 32:
-        return f64_to_i32(f64(lhs), softfloat_roundingMode, true);
-    default:
-        break;
+        return static_cast<narrower_t<W>>(f32_to_i16(f32(lhs), softfloat_roundingMode, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(f64_to_i32(f64(lhs), softfloat_roundingMode, true));
+    }
 };
 
-inline constexpr uint64_t convert_narrowing_rtz_xu_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_rtz_xu_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return f32_to_ui16(f32(lhs), softfloat_round_minMag, true);
-    case 32:
-        return f64_to_ui32(f64(lhs), softfloat_round_minMag, true);
-    default:
-        break;
+        return static_cast<narrower_t<W>>(f32_to_ui16(f32(lhs), softfloat_round_minMag, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(f64_to_ui32(f64(lhs), softfloat_round_minMag, true));
+    }
 };
 
-inline constexpr uint64_t convert_narrowing_rtz_x_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_rtz_x_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return f32_to_i16(f32(lhs), softfloat_round_minMag, true);
-    case 32:
-        return f64_to_i32(f64(lhs), softfloat_round_minMag, true);
-    default:
-        break;
+        return static_cast<narrower_t<W>>(f32_to_i16(f32(lhs), softfloat_round_minMag, true));
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(f64_to_i32(f64(lhs), softfloat_round_minMag, true));
+    }
 };
 
 // (Un)signed int to float, narrowing
-inline constexpr uint64_t convert_narrowing_f_xu(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_f_xu = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return ui32_to_f16(lhs).v;
-    case 32:
-        return ui64_to_f32(lhs).v;
-    default:
-        break;
+        return static_cast<narrower_t<W>>(ui32_to_f16(lhs).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(ui64_to_f32(lhs).v);
+    }
 };
 
-inline constexpr uint64_t convert_narrowing_f_x(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_f_x = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return i32_to_f16(lhs).v;
-    case 32:
-        return i64_to_f32(lhs).v;
-    default:
-        break;
+        return static_cast<narrower_t<W>>(i32_to_f16(lhs).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(i64_to_f32(lhs).v);
+    }
 };
 
 // Float to float, narrowing
-inline constexpr uint64_t convert_narrowing_f_f(uint64_t const lhs, SewType const sew)
+inline constexpr auto convert_narrowing_f_f = []<typename W>(W const lhs, OpContext &) -> narrower_t<W>
 {
-    switch (to_underlying(sew))
+    if constexpr (bits_of<narrower_t<W>> == 16)
     {
-    case 16:
-        return f32_to_f16(f32(lhs)).v;
-    case 32:
-        return f64_to_f32(f64(lhs)).v;
-    default:
-        break;
+        return static_cast<narrower_t<W>>(f32_to_f16(f32(lhs)).v);
     }
-    return 0;
+    else
+    {
+        static_assert(bits_of<narrower_t<W>> == 32);
+        return static_cast<narrower_t<W>>(f64_to_f32(f64(lhs)).v);
+    }
 };
+
 /* End 13.19. */

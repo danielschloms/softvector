@@ -33,6 +33,7 @@
  * - Replace Load/Store instructions
  */
 
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cstdint>
@@ -64,7 +65,8 @@ enum class SignType
 enum class MaskType
 {
     Masked,
-    Unmasked
+    Unmasked,
+    Carry, // all elements, v0 is data: the carry or borrow in, or the merge selector
 };
 
 enum class ImmExtensionType
@@ -80,173 +82,6 @@ enum class SxfType
     Sof
 };
 
-/* --- Questionable Template Stuff --- */
-
-template <typename BaseType>
-struct TypeWidener;
-
-template <>
-struct TypeWidener<uint8_t>
-{
-    using wide_type = uint16_t;
-};
-template <>
-struct TypeWidener<uint16_t>
-{
-    using wide_type = uint32_t;
-};
-template <>
-struct TypeWidener<uint32_t>
-{
-    using wide_type = uint64_t;
-};
-template <>
-struct TypeWidener<int8_t>
-{
-    using wide_type = int16_t;
-};
-template <>
-struct TypeWidener<int16_t>
-{
-    using wide_type = int32_t;
-};
-template <>
-struct TypeWidener<int32_t>
-{
-    using wide_type = int64_t;
-};
-
-template <uint8_t Sew, SignType Sign>
-struct ElementTypeMap;
-
-template <>
-struct ElementTypeMap<8, SignType::Signed>
-{
-    using element_type = int8_t;
-};
-template <>
-struct ElementTypeMap<16, SignType::Signed>
-{
-    using element_type = int16_t;
-};
-template <>
-struct ElementTypeMap<32, SignType::Signed>
-{
-    using element_type = int32_t;
-};
-template <>
-struct ElementTypeMap<64, SignType::Signed>
-{
-    using element_type = int64_t;
-};
-template <>
-struct ElementTypeMap<8, SignType::Unsigned>
-{
-    using element_type = uint8_t;
-};
-template <>
-struct ElementTypeMap<16, SignType::Unsigned>
-{
-    using element_type = uint16_t;
-};
-template <>
-struct ElementTypeMap<32, SignType::Unsigned>
-{
-    using element_type = uint32_t;
-};
-template <>
-struct ElementTypeMap<64, SignType::Unsigned>
-{
-    using element_type = uint64_t;
-};
-
-template <uint8_t Sew, SignType Sign, uint8_t Factor>
-struct ExtTypes;
-
-template <>
-struct ExtTypes<16, SignType::Signed, 2>
-{
-    using source_type = int8_t;
-    using dest_type = int16_t;
-};
-
-template <>
-struct ExtTypes<16, SignType::Unsigned, 2>
-{
-    using source_type = uint8_t;
-    using dest_type = uint16_t;
-};
-
-template <>
-struct ExtTypes<32, SignType::Signed, 2>
-{
-    using source_type = int16_t;
-    using dest_type = int32_t;
-};
-
-template <>
-struct ExtTypes<32, SignType::Unsigned, 2>
-{
-    using source_type = uint16_t;
-    using dest_type = uint32_t;
-};
-
-template <>
-struct ExtTypes<32, SignType::Signed, 4>
-{
-    using source_type = int8_t;
-    using dest_type = int32_t;
-};
-
-template <>
-struct ExtTypes<32, SignType::Unsigned, 4>
-{
-    using source_type = uint8_t;
-    using dest_type = uint32_t;
-};
-
-template <>
-struct ExtTypes<64, SignType::Signed, 2>
-{
-    using source_type = int32_t;
-    using dest_type = int64_t;
-};
-
-template <>
-struct ExtTypes<64, SignType::Unsigned, 2>
-{
-    using source_type = uint32_t;
-    using dest_type = uint64_t;
-};
-
-template <>
-struct ExtTypes<64, SignType::Signed, 4>
-{
-    using source_type = int16_t;
-    using dest_type = int64_t;
-};
-
-template <>
-struct ExtTypes<64, SignType::Unsigned, 4>
-{
-    using source_type = uint16_t;
-    using dest_type = uint64_t;
-};
-
-template <>
-struct ExtTypes<64, SignType::Signed, 8>
-{
-    using source_type = int8_t;
-    using dest_type = int64_t;
-};
-
-template <>
-struct ExtTypes<64, SignType::Unsigned, 8>
-{
-    using source_type = uint8_t;
-    using dest_type = uint64_t;
-};
-
 /* --- Private globals --- */
 
 constexpr auto sew_8 = 8;
@@ -254,98 +89,7 @@ constexpr auto sew_16 = 16;
 constexpr auto sew_32 = 32;
 constexpr auto sew_64 = 64;
 
-auto g_fp_rounding_mode = FPRoundingMode::rnu;
-
-/* --- Sew/mask dispatch helpers --------------------------------------------------
- * Replace the old ITERATOR_SWITCH / WIDE_ITERATOR_SWITCH / SAT_ITERATOR_SWITCH /
- * WIDE_SAT_ITERATOR_SWITCH macros. Given a runtime SEW and the "instruction is
- * masked" bit, they pick the element type (via ElementTypeMap) and MaskType at
- * compile time, then invoke the supplied generic lambda body. Because the
- * element type, mask, and the *operation* (an `auto` NTTP) are all resolved at
- * compile time, the per-element operation becomes a direct inlined call instead
- * of an indirect function-pointer call, letting GCC auto-vectorise the loops.
- */
-template <SignType Sign, typename Body>
-inline constexpr void dispatch_sew_mask(unsigned const sew, bool const masked, Body &&body)
-{
-    switch (sew)
-    {
-    case 8:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<8, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<8, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    case 16:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<16, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<16, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    case 32:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<32, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<32, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    case 64:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<64, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<64, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    default:
-        break;
-    }
-}
-
-// Widening/narrowing operations never target SEW=64 (there is nothing wider to
-// double into), so this variant only handles SEW 8/16/32.
-template <SignType Sign, typename Body>
-inline constexpr void dispatch_sew_mask_wide(unsigned const sew, bool const masked, Body &&body)
-{
-    switch (sew)
-    {
-    case 8:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<8, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<8, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    case 16:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<16, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<16, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    case 32:
-        if (masked)
-            body(std::type_identity<typename ElementTypeMap<32, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Masked>{});
-        else
-            body(std::type_identity<typename ElementTypeMap<32, Sign>::element_type>{},
-                 std::integral_constant<MaskType, MaskType::Unmasked>{});
-        break;
-    default:
-        break;
-    }
-}
-
 /* --- Private function declarations --- */
-
-// Helper declarations
 
 inline constexpr auto decode_sew(uint32_t vtype) -> unsigned;
 
@@ -362,212 +106,442 @@ inline constexpr uint64_t get_raw_scalar(void *const scalar_field, unsigned cons
 inline constexpr uint64_t get_float_scalar(void *const float_scalar_field, unsigned const sew, unsigned const flen,
                                            unsigned const rs1);
 
-// Dispatcher declarations
-
-#define VV_DISPATCHER_DECL(iterator)                                                                          \
-    template <SignType Sign, auto Op, typename OpType = decltype(Op)>                                         \
-    inline constexpr void iterator##_dispatch(                                                                \
-        void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-        uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
-
-#define VX_DISPATCHER_DECL(iterator)                                                                                  \
-    template <SignType Sign, auto Op, typename OpType = decltype(Op)>                                                 \
-    inline constexpr void iterator##_dispatch(                                                                        \
-        void *const vector_field, void *const scalar_field, uint16_t const vtype, uint8_t const instruction_mask_bit, \
-        uint8_t const vd, uint8_t const vs2, uint8_t const rs1, uint16_t const vstart, uint32_t const vlen,           \
-        uint16_t xlen, uint32_t const vl);
-
-VV_DISPATCHER_DECL(vv)
-VV_DISPATCHER_DECL(widening_vv)
-VV_DISPATCHER_DECL(widening_wv)
-VV_DISPATCHER_DECL(narrowing_wv)
-VV_DISPATCHER_DECL(reduce)
-VV_DISPATCHER_DECL(widening_reduce)
-
-VX_DISPATCHER_DECL(vx)
-VX_DISPATCHER_DECL(widening_vx)
-VX_DISPATCHER_DECL(widening_wx)
-VX_DISPATCHER_DECL(narrowing_wx)
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType = decltype(Op)>
-inline constexpr void vi_dispatch(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                  uint8_t const vd, uint8_t const vs2, uint8_t immediate, uint16_t const vstart,
-                                  uint32_t const vlen, uint32_t const vl);
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType = decltype(Op)>
-inline constexpr void narrowing_wi_dispatch(void *const vector_field, uint16_t const vtype,
-                                            uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                            uint8_t const immediate, uint16_t const vstart, uint32_t const vlen,
-                                            uint32_t const vl);
-
 template <unsigned Sew, unsigned Factor>
 inline constexpr void dispatch_iterate_vext(void *const vector_field, bool const is_masked, uint8_t const vd,
                                             uint8_t const vs2, bool const is_signed, uint16_t const vstart,
                                             uint32_t const vlen, uint32_t const vl);
 
-template <SignType Sign, auto Op, typename OpType = decltype(Op)>
-inline constexpr void dispatch_iterate_v_unary(void *const vector_field, uint16_t const vtype,
-                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                               uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
-
-template <auto Op, typename OpType = decltype(Op)>
-inline constexpr void widening_unary_dispatch(void *const vector_field, uint16_t const vtype,
-                                              uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                              uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
-
-template <auto Op, typename OpType = decltype(Op)>
-inline constexpr void narrowing_unary_dispatch(void *const vector_field, uint16_t const vtype,
-                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                               uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
-
-template <auto Op, typename OpType = decltype(Op), SignType Sign = SignType::Unsigned>
-inline constexpr void vf_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                  uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                  uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t flen,
-                                  uint32_t const vl);
-
-template <auto Op, typename OpType = decltype(Op), SignType Sign = SignType::Unsigned>
-inline constexpr void dispatch_iterate_widening_vf(void *const vector_field, void *const scalar_field,
-                                                   uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                                   uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                                                   uint16_t const vstart, uint32_t const vlen, uint16_t flen,
-                                                   uint32_t const vl);
-
-template <auto Op, typename OpType = decltype(Op), SignType Sign = SignType::Unsigned>
-inline constexpr void dispatch_iterate_widening_wf(void *const vector_field, void *const scalar_field,
-                                                   uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                                   uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                                                   uint16_t const vstart, uint32_t const vlen, uint16_t flen,
-                                                   uint32_t const vl);
-
-template <SignType Sign, auto Op, typename OpType = decltype(Op)>
-inline constexpr bool sat_vv_dispatch(void *const vector_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                      uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType = decltype(Op)>
-inline constexpr bool sat_vi_dispatch(void *const vector_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                      uint8_t immediate, uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
-
-template <SignType Sign, auto Op, typename OpType = decltype(Op)>
-inline constexpr bool sat_vx_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                      uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                      uint32_t const vl);
-
-template <SignType Sign, auto Op, typename OpType = decltype(Op)>
-inline constexpr bool narrowing_sat_wv_dispatch(void *const vector_field, uint16_t const vtype,
-                                                uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                                uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
-                                                uint32_t const vl);
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType = decltype(Op)>
-inline constexpr bool narrowing_sat_wi_dispatch(void *const vector_field, uint16_t const vtype,
-                                                uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                                uint8_t immediate, uint16_t const vstart, uint32_t const vlen,
-                                                uint32_t const vl);
-
-template <SignType Sign, auto Op, typename OpType = decltype(Op)>
-inline constexpr bool narrowing_sat_wx_dispatch(void *const vector_field, void *const scalar_field,
-                                                uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                                uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                                                uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                                uint32_t const vl);
-
-// Iterator declarations
-#define VV_ITERATOR_DECL(name)                                                                               \
-    template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>            \
-        requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>                        \
-    inline constexpr void name##_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl, \
-                                         unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base);
-
-#define VXI_ITERATOR_DECL(name)                                                                              \
-    template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>            \
-        requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>                        \
-    inline constexpr void name##_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl, \
-                                         unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base);
-
-VV_ITERATOR_DECL(vv)
-VV_ITERATOR_DECL(reduce)
-VV_ITERATOR_DECL(widening_reduce)
-VV_ITERATOR_DECL(widening_vv)
-VV_ITERATOR_DECL(widening_wv)
-VV_ITERATOR_DECL(narrowing_wv)
-
-VXI_ITERATOR_DECL(vxi)
-VXI_ITERATOR_DECL(widening_vx)
-VXI_ITERATOR_DECL(widening_wx)
-VXI_ITERATOR_DECL(narrowing_wxi)
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void unary_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                    unsigned const vd_base, unsigned const vs2_base);
-
-template <typename SourceType, typename DestType, MaskType Masked>
-    requires ValidVectorElementType<SourceType> and ValidVectorElementType<DestType>
-inline constexpr void vext_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                   unsigned const vd_base, unsigned const vs2_base);
-
-// vfwcvt: SEW wide source elements, 2 * SEW wide destination elements
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and std::is_same_v<OpType, UnaryOpSewData>
-inline constexpr void widening_unary_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                             unsigned const vd_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked);
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i) { wide_elements[vd_base + i] = Op(vector_elements[vs2_base + i], static_cast<SewType>(sew)); });
-}
-
-// vfncvt: 2 * SEW wide source elements, SEW wide destination elements
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and std::is_same_v<OpType, UnaryOpSewData>
-inline constexpr void narrowing_unary_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                              unsigned const vd_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked);
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i) { vector_elements[vd_base + i] = Op(wide_elements[vs2_base + i], static_cast<SewType>(sew)); });
-}
-
 template <SxfType Sxf, MaskType Mask>
 inline constexpr void sxf_iterate(void *const vector_field, unsigned const vd, unsigned const vs2,
                                   uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
 
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool sat_vv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                     unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base);
+/* --- Element types --- */
 
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool narrowing_sat_wv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                               unsigned const vd_base, unsigned const vs1_base,
-                                               unsigned const vs2_base);
+// The element type of SEW Bits: the signedness of the instruction picks the operation's interpretation of the bits
+template <unsigned Bits, SignType Sign>
+using element_t = std::conditional_t<Sign == SignType::Signed, int_t<Bits>, uint_t<Bits>>;
 
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool sat_vxi_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                      unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base);
+// The SEWs an instruction is defined for: widening and narrowing instructions have no 2 * SEW for SEW = 64, and the
+// floating-point formats start at half precision
+template <unsigned... Bits>
+struct SewList
+{
+};
+using IntSews = SewList<8, 16, 32, 64>;
+using WideIntSews = SewList<8, 16, 32>;
+using FpSews = SewList<16, 32, 64>;
+using WideFpSews = SewList<16, 32>;
 
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                                unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base);
+// The element widths of the operands
+enum class Widths
+{
+    Single,    // vd, vs2 and the second source SEW
+    Widening,  // vd 2 * SEW
+    WideVs2,   // vd and vs2 2 * SEW (the .w forms of the widening instructions)
+    Narrowing, // vs2 2 * SEW
+};
+
+template <Widths W, typename T>
+struct Layout
+{
+    using Vd = std::conditional_t<W == Widths::Widening || W == Widths::WideVs2, wider_t<T>, T>;
+    using Vs2 = std::conditional_t<W == Widths::WideVs2 || W == Widths::Narrowing, wider_t<T>, T>;
+    using Src1 = T;
+};
+
+template <Widths W>
+using IntSewsFor = std::conditional_t<W == Widths::Single, IntSews, WideIntSews>;
+template <Widths W>
+using FpSewsFor = std::conditional_t<W == Widths::Single, FpSews, WideFpSews>;
+
+/* --- Operands --- */
+
+// The operands every vector instruction has
+struct VectorInstruction
+{
+    void *vector_field;
+    uint16_t vtype;
+    uint8_t instruction_mask_bit;
+    uint8_t vd;
+    uint8_t vs2;
+    uint16_t vstart;
+    uint32_t vlen;
+    uint32_t vl;
+    FPRoundingMode vxrm;
+
+    // The elements of vector register `index` (of its register group), as T
+    template <typename T>
+    [[nodiscard]] auto reg(unsigned const index) const -> T *
+    {
+        return static_cast<T *>(static_cast<void *>(static_cast<uint8_t *>(vector_field) + (index * (vlen / 8))));
+    }
+};
+
+// The second source operand: the vector register vs1, a scalar for all elements (x[rs1], f[rs1] or the immediate,
+// extended to 64 bits), or none (unary instructions)
+struct VectorSource
+{
+    uint8_t vs1;
+};
+struct ScalarSource
+{
+    uint64_t value;
+};
+struct NoSource
+{
+};
+
+template <typename T>
+struct VectorOperand
+{
+    T const *elements;
+    auto operator[](size_t const i) const -> T { return elements[i]; }
+};
+template <typename T>
+struct ScalarOperand
+{
+    T value;
+    auto operator[](size_t /*i*/) const -> T { return value; }
+};
+
+template <typename T>
+inline auto operand(VectorInstruction const &instruction, VectorSource const source) -> VectorOperand<T>
+{
+    return { instruction.reg<T>(source.vs1) };
+}
+template <typename T>
+inline auto operand(VectorInstruction const & /*instruction*/, ScalarSource const source) -> ScalarOperand<T>
+{
+    // Truncates to SEW: x[rs1] is sign-extended to SEW or truncated to it (spec 10.1), as is the immediate
+    return { static_cast<T>(source.value) };
+}
+template <typename T>
+inline auto operand(VectorInstruction const & /*instruction*/, NoSource const source) -> NoSource
+{
+    return source;
+}
+
+// x[rs1], sign-extended to 64 bits
+inline auto read_x(void const *const scalar_field, unsigned const xlen, unsigned const rs1) -> uint64_t
+{
+    if (xlen == 32)
+    {
+        return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t const *>(scalar_field)[rs1]));
+    }
+    return static_cast<uint64_t const *>(scalar_field)[rs1];
+}
+
+template <ImmExtensionType Extension>
+inline constexpr auto extend_immediate(uint8_t const imm) -> uint64_t
+{
+    return Extension == ImmExtensionType::SignExtend ? sign_extend_immediate(imm) : imm;
+}
+
+/* --- Masks --- */
+
+// Mask bit i of a mask register
+inline auto mask_bit(uint8_t const *const mask, size_t const i) -> bool
+{
+    return static_cast<bool>((mask[i / 8] >> (i % 8)) & 1);
+}
+
+// Writes the result bits of a mask-producing instruction one 64-bit word at a time instead of one bit at a time (a
+// read-modify-write of vd for every element). Each word is written after the elements it holds the bits of, so
+// after their sources (which may overlap vd) are read. Call flush() at the end.
+class MaskWriter
+{
+  public:
+    explicit MaskWriter(uint8_t *const mask) : mask_(mask) {}
+
+    void set(size_t const i, bool const bit)
+    {
+        if (i / 64 != word_)
+        {
+            flush();
+            word_ = i / 64;
+        }
+        bits_ |= static_cast<uint64_t>(bit) << (i % 64);
+        written_ |= uint64_t{ 1 } << (i % 64);
+    }
+
+    // Writes the bytes with written bits only: a mask register can be shorter than 64 bits (VLEN = 32)
+    void flush()
+    {
+        for (size_t byte = 0; written_ != 0; ++byte, written_ >>= 8, bits_ >>= 8)
+        {
+            auto const written = static_cast<uint8_t>(written_);
+            if (written != 0)
+            {
+                auto &target = mask_[(word_ * 8) + byte];
+                target = static_cast<uint8_t>((target & ~written) | (static_cast<uint8_t>(bits_) & written));
+            }
+        }
+        bits_ = 0;
+    }
+
+  private:
+    uint8_t *mask_;
+    size_t word_ = 0;
+    uint64_t bits_ = 0;
+    uint64_t written_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Word-level masked iteration
+//
+// RVV masks are stored as a flat bit array over the vector register file: the
+// mask bit for element `i` lives at `vector_elements[i / sew]` bit `i % sew`.
+// Because the element type width equals `Sew`, a whole mask word of `Sew` lanes
+// is exactly one element `vector_elements[g]`. We exploit this to process a
+// group of `Sew` lanes at once:
+//   * word == 0        -> every lane is inactive, skip the whole group (free),
+//   * word == all ones -> every lane is active, run the body in a straight-line
+//                         (branch-free, auto-vectorisable) inner loop,
+//   * otherwise        -> per-lane fallback (identical to the old behaviour).
+//
+// `Grouped` is true only for masked (non-"mask-as-data") instructions, where an
+// inactive lane must be left untouched. Mask-as-data and unmasked instructions
+// use `Grouped == false` and simply run the body once per lane.
+template <typename Elm, unsigned Sew, bool Grouped, typename Cb>
+inline constexpr void mask_foreach(Elm const *const vf, std::size_t const lo, std::size_t const hi, Cb &&cb)
+{
+    if constexpr (!Grouped)
+    {
+        for (std::size_t i = lo; i < hi; ++i)
+        {
+            cb(i);
+        }
+        return;
+    }
+
+    if (hi <= lo)
+    {
+        return;
+    }
+    using U = std::make_unsigned_t<Elm>;
+    constexpr U full = static_cast<U>(~static_cast<U>(0));
+    std::size_t const g_first = lo / Sew;
+    std::size_t const g_last = (hi - 1) / Sew;
+
+    // Tier 1: a fully-active mask (the ideal dense case) degrades cleanly to the
+    // flat unmasked loop, so the compiler auto-vectorises it exactly as well.
+    {
+        bool all = true;
+        for (std::size_t g = g_first; g <= g_last; ++g)
+        {
+            if (static_cast<U>(vf[g]) != full)
+            {
+                all = false;
+                break;
+            }
+        }
+        if (all)
+        {
+            for (std::size_t i = lo; i < hi; ++i)
+            {
+                cb(i);
+            }
+            return;
+        }
+    }
+
+    // Tier 2: skip all-zero words wholesale; otherwise run the body for every
+    // active lane. Mixed words fall back to the per-lane behaviour.
+    for (std::size_t g = g_first; g <= g_last; ++g)
+    {
+        U const w = static_cast<U>(vf[g]);
+        if (w == 0)
+        {
+            continue;
+        }
+        std::size_t const g0 = g * Sew;
+        std::size_t const b0 = g0 < lo ? lo : g0;
+        std::size_t const b1 = (g0 + Sew) < hi ? (g0 + Sew) : hi;
+        for (std::size_t i = b0; i < b1; ++i)
+        {
+            if (static_cast<bool>((w >> (i - g0)) & 1))
+            {
+                cb(i);
+            }
+        }
+    }
+}
+
+// Masked: the elements whose v0 bit is set. Unmasked: all elements. Carry: all elements, with the v0 bit of each in
+// ctx.carry (the carry or borrow in, or the merge selector)
+template <MaskType Mask, typename Body>
+inline void for_each_active(VectorInstruction const &instruction, OpContext &ctx, Body &&body)
+{
+    if constexpr (Mask == MaskType::Masked)
+    {
+        mask_foreach<uint64_t, 64, true>(instruction.reg<uint64_t const>(0), instruction.vstart, instruction.vl, body);
+    }
+    else
+    {
+        // Bounds in locals: the element stores may alias `instruction` (uint8_t, or int32_t and uint32_t), and a bound
+        // reloaded in every iteration prevents vectorization
+        size_t const vstart = instruction.vstart;
+        size_t const vl = instruction.vl;
+        auto const *const v0 = instruction.reg<uint8_t const>(0);
+        for (size_t i = vstart; i < vl; ++i)
+        {
+            if constexpr (Mask == MaskType::Carry)
+            {
+                ctx.carry = mask_bit(v0, i);
+            }
+            body(i);
+        }
+    }
+}
+
+/* --- Iterators --- */
+
+// vd[i] = Op(vs2[i], src1[i]), Op(vs2[i]) for unary instructions, and vd[i] = Op(src1[i], vs2[i], vd[i]) for the
+// multiply-adds. An operation with a bool result writes mask bit i of vd. Returns whether an element saturated.
+template <Widths W, MaskType Mask, auto Op, typename T, typename Source>
+inline auto elementwise(VectorInstruction const &instruction, Source const source) -> bool
+{
+    using L = Layout<W, T>;
+    using Vd = typename L::Vd;
+    auto *const vd = instruction.reg<Vd>(instruction.vd);
+    MaskWriter vd_mask{ instruction.reg<uint8_t>(instruction.vd) };
+    auto const *const vs2 = instruction.reg<typename L::Vs2>(instruction.vs2);
+    auto const src1 = operand<typename L::Src1>(instruction, source);
+    OpContext ctx{ .vxrm = instruction.vxrm };
+
+    for_each_active<Mask>(instruction, ctx,
+                          [&](size_t const i)
+                          {
+                              auto const result = [&]
+                              {
+                                  if constexpr (std::is_same_v<Source, NoSource>)
+                                  {
+                                      return Op(vs2[i], ctx);
+                                  }
+                                  else if constexpr (std::is_invocable_v<decltype(Op), typename L::Src1,
+                                                                         typename L::Vs2, Vd, OpContext &>)
+                                  {
+                                      return Op(src1[i], vs2[i], vd[i], ctx);
+                                  }
+                                  else
+                                  {
+                                      return Op(vs2[i], src1[i], ctx);
+                                  }
+                              }();
+                              if constexpr (std::is_same_v<decltype(result), bool const>)
+                              {
+                                  vd_mask.set(i, result);
+                              }
+                              else
+                              {
+                                  static_assert(std::is_same_v<decltype(result), Vd const>);
+                                  vd[i] = result;
+                              }
+                          });
+    vd_mask.flush();
+    return ctx.saturated;
+}
+
+// vd[0] = Op(...Op(Op(vs1[0], vs2[0]), vs2[1])...), with a 2 * SEW wide accumulator for the widening reductions
+template <Widths W, MaskType Mask, auto Op, typename T>
+inline auto reduce(VectorInstruction const &instruction, uint8_t const vs1) -> bool
+{
+    using Accumulator = typename Layout<W, T>::Vd;
+    if (instruction.vl == 0)
+    {
+        return false;
+    }
+    auto const *const vs2 = instruction.reg<T>(instruction.vs2);
+    OpContext ctx{};
+    auto accumulator = instruction.reg<Accumulator>(vs1)[0];
+    for_each_active<Mask>(instruction, ctx, [&](size_t const i) { accumulator = Op(accumulator, vs2[i], ctx); });
+    instruction.reg<Accumulator>(instruction.vd)[0] = accumulator;
+    return false;
+}
+
+// The mask-register logical instructions: vd.mask[i] = Op(vs2.mask[i], vs1.mask[i]). (They are always unmasked: vm = 0
+// is reserved, and applies the mask here.)
+template <MaskType Mask, auto Op>
+inline auto mask_logical(VectorInstruction const &instruction, uint8_t const vs1) -> bool
+{
+    MaskWriter vd{ instruction.reg<uint8_t>(instruction.vd) };
+    auto const *const lhs = instruction.reg<uint8_t const>(instruction.vs2);
+    auto const *const rhs = instruction.reg<uint8_t const>(vs1);
+    OpContext ctx{};
+    for_each_active<Mask>(instruction, ctx,
+                          [&](size_t const i) { vd.set(i, Op(mask_bit(lhs, i), mask_bit(rhs, i), ctx)); });
+    vd.flush();
+    return false;
+}
+
+/* --- Dispatchers: from the runtime SEW and mask bit to the iterator instance --- */
+
+// Calls body(std::type_identity<T>{}) with the element type T of `sew`; nothing for a SEW not in the list
+template <SignType Sign, unsigned... Bits, typename Body>
+inline auto dispatch_sew(SewList<Bits...> /*sews*/, unsigned const sew, Body &&body) -> bool
+{
+    bool result = false;
+    static_cast<void>(((sew == Bits && (result = body(std::type_identity<element_t<Bits, Sign>>{}), true)) || ...));
+    return result;
+}
+
+template <auto Op, auto... Ops>
+inline constexpr bool is_one_of =
+    (std::is_same_v<std::remove_cvref_t<decltype(Op)>, std::remove_cvref_t<decltype(Ops)>> || ...);
+
+// vm = 0 makes these use v0 as data (carry or borrow in, merge selector) instead of as the mask
+template <auto Op>
+inline constexpr bool reads_v0_as_data = is_one_of<Op, adc_int, sbc_int, merge, madc, msbc>;
+
+template <auto Op, typename Body>
+inline auto dispatch_mask(uint8_t const instruction_mask_bit, Body &&body) -> bool
+{
+    if (!is_masked_instruction(static_cast<bool>(instruction_mask_bit)))
+    {
+        return body(std::integral_constant<MaskType, MaskType::Unmasked>{});
+    }
+    if constexpr (reads_v0_as_data<Op>)
+    {
+        return body(std::integral_constant<MaskType, MaskType::Carry>{});
+    }
+    else
+    {
+        return body(std::integral_constant<MaskType, MaskType::Masked>{});
+    }
+}
+
+template <Widths W, SignType Sign, typename Sews, auto Op, typename Source>
+inline auto elementwise_dispatch(VectorInstruction const &instruction, Source const source) -> bool
+{
+    return dispatch_sew<Sign>(Sews{}, decode_sew(instruction.vtype),
+                              [&]<typename T>(std::type_identity<T>)
+                              {
+                                  return dispatch_mask<Op>(
+                                      instruction.instruction_mask_bit,
+                                      [&]<MaskType Mask>(std::integral_constant<MaskType, Mask>)
+                                      { return elementwise<W, Mask, Op, T>(instruction, source); });
+                              });
+}
+
+template <Widths W, SignType Sign, typename Sews, auto Op>
+inline auto reduce_dispatch(VectorInstruction const &instruction, uint8_t const vs1) -> bool
+{
+    return dispatch_sew<Sign>(Sews{}, decode_sew(instruction.vtype),
+                              [&]<typename T>(std::type_identity<T>)
+                              {
+                                  return dispatch_mask<Op>(instruction.instruction_mask_bit,
+                                                           [&]<MaskType Mask>(std::integral_constant<MaskType, Mask>)
+                                                           { return reduce<W, Mask, Op, T>(instruction, vs1); });
+                              });
+}
+
+template <auto Op>
+inline auto mask_logical_dispatch(VectorInstruction const &instruction, uint8_t const vs1) -> bool
+{
+    return dispatch_mask<Op>(instruction.instruction_mask_bit,
+                             [&]<MaskType Mask>(std::integral_constant<MaskType, Mask>)
+                             { return mask_logical<Mask, Op>(instruction, vs1); });
+}
 
 /* --- Public function definitions --- */
 
@@ -587,314 +561,170 @@ inline constexpr auto is_widening_fp_sew(unsigned const sew) -> bool
     return sew == 16 || sew == 32;
 }
 
-#define VRED_OP(name, inner_op, sign)                                                                                  \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        reduce_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen, vl);    \
-        return 0;                                                                                                      \
+// The parameters of the entry points, by the kind of the second source operand
+#define VV_PARAMS                                                                                         \
+    void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
+        uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl
+#define VI_PARAMS                                                                                         \
+    void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
+        uint8_t const vs2, uint8_t const imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl
+#define VX_PARAMS                                                                                                 \
+    void *const vector_field, void *const scalar_field, uint16_t const vtype, uint8_t const instruction_mask_bit, \
+        uint8_t const vd, uint8_t const vs2, uint8_t const rs1, uint16_t const vstart, uint32_t const vlen,       \
+        uint32_t const vl, uint8_t const xlen
+#define VF_PARAMS                                                                                   \
+    void *const vector_field, void *const float_scalar_field, uint16_t const vtype,                 \
+        uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1, \
+        uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen
+#define V_PARAMS                                                                                          \
+    void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
+        uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl
+
+#define INSTRUCTION(mask_bit, rounding_mode)                                                                    \
+    VectorInstruction                                                                                           \
+    {                                                                                                           \
+        .vector_field = vector_field, .vtype = vtype, .instruction_mask_bit = (mask_bit), .vd = vd, .vs2 = vs2, \
+        .vstart = vstart, .vlen = vlen, .vl = vl, .vxrm = static_cast<FPRoundingMode>(rounding_mode)            \
     }
 
-#define W_VRED_OP(name, inner_op, sign)                                                                                \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        widening_reduce_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart,      \
-                                                 vlen, vl);                                                            \
-        return 0;                                                                                                      \
+// Integer instructions return vxsat: whether an element saturated (never for most of them)
+#define INT_OP(name, params, widths, op, sign, source)                       \
+    uint8_t name(params)                                                     \
+    {                                                                        \
+        return elementwise_dispatch<widths, sign, IntSewsFor<widths>, op>(   \
+            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), source); \
+    }
+#define ROUNDING_INT_OP(name, params, widths, op, sign, source)            \
+    uint8_t name(params, uint8_t const rounding_mode)                      \
+    {                                                                      \
+        return elementwise_dispatch<widths, sign, IntSewsFor<widths>, op>( \
+            INSTRUCTION(instruction_mask_bit, rounding_mode), source);     \
     }
 
-#define VFRED_OP(name, inner_op)                                                                                       \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_fp_sew(decode_sew(vtype)))                                                                             \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        reduce_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, \
-                                                      vlen, vl);                                                       \
-        return 0;                                                                                                      \
-    }
+#define VV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::Single, op, sign, VectorSource{ vs1 })
+#define W_VV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::Widening, op, sign, VectorSource{ vs1 })
+#define W_WV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::WideVs2, op, sign, VectorSource{ vs1 })
+#define N_WV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::Narrowing, op, sign, VectorSource{ vs1 })
+#define VX_OP(name, op, sign) \
+    INT_OP(name, VX_PARAMS, Widths::Single, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
+#define W_VX_OP(name, op, sign) \
+    INT_OP(name, VX_PARAMS, Widths::Widening, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
+#define W_WX_OP(name, op, sign) \
+    INT_OP(name, VX_PARAMS, Widths::WideVs2, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
+#define N_WX_OP(name, op, sign) \
+    INT_OP(name, VX_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
+#define VI_OP(name, op, sign, extension) \
+    INT_OP(name, VI_PARAMS, Widths::Single, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
+#define N_WI_OP(name, op, sign, extension) \
+    INT_OP(name, VI_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
 
-#define W_VFRED_OP(name, inner_op)                                                                                     \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        widening_reduce_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1,     \
-                                                               vs2, vstart, vlen, vl);                                 \
-        return 0;                                                                                                      \
-    }
+// Fixed-point instructions with the rounding mode vxrm
+#define ROUND_VV_OP(name, op, sign) ROUNDING_INT_OP(name, VV_PARAMS, Widths::Single, op, sign, VectorSource{ vs1 })
+#define ROUND_VX_OP(name, op, sign) \
+    ROUNDING_INT_OP(name, VX_PARAMS, Widths::Single, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
+#define ROUND_VI_OP(name, op, sign, extension) \
+    ROUNDING_INT_OP(name, VI_PARAMS, Widths::Single, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
+#define ROUND_N_WV_OP(name, op, sign) ROUNDING_INT_OP(name, VV_PARAMS, Widths::Narrowing, op, sign, VectorSource{ vs1 })
+#define ROUND_N_WX_OP(name, op, sign) \
+    ROUNDING_INT_OP(name, VX_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
+#define ROUND_N_WI_OP(name, op, sign, extension) \
+    ROUNDING_INT_OP(name, VI_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
 
-#define VV_OP(name, inner_op, sign)                                                                                    \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        vv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen, vl);        \
-        return 0;                                                                                                      \
+// vadc, vsbc and vmerge, which have no vm bit: v0 is always the carry, borrow or selector
+#define VV_OP_MASKED_ONLY(name, op, sign)                                                                   \
+    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs1,       \
+                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)          \
+    {                                                                                                       \
+        return elementwise_dispatch<Widths::Single, sign, IntSews, op>(INSTRUCTION(0, FPRoundingMode::rnu), \
+                                                                       VectorSource{ vs1 });                \
     }
-
-#define W_VV_OP(name, inner_op, sign)                                                                                  \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        widening_vv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen,    \
-                                             vl);                                                                      \
-        return 0;                                                                                                      \
-    }
-
-#define W_WV_OP(name, inner_op, sign)                                                                                  \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        widening_wv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen,    \
-                                             vl);                                                                      \
-        return 0;                                                                                                      \
-    }
-
-#define N_WV_OP(name, inner_op, sign)                                                                                  \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        narrowing_wv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen,   \
-                                              vl);                                                                     \
-        return 0;                                                                                                      \
-    }
-
-#define VI_OP(name, inner_op, sign, imm_extension)                                                                     \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint8_t imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)        \
-    {                                                                                                                  \
-        vi_dispatch<sign, imm_extension, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, imm, vstart,    \
-                                                   vlen, vl);                                                          \
-        return 0;                                                                                                      \
-    }
-
-#define N_WI_OP(name, inner_op, sign, imm_extension)                                                                   \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint8_t const imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        narrowing_wi_dispatch<sign, imm_extension, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, imm,  \
-                                                             vstart, vlen, vl);                                        \
-        return 0;                                                                                                      \
-    }
-
-#define VX_OP(name, inner_op, sign)                                                                                \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                         \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,       \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)                \
-    {                                                                                                              \
-        vx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, vstart, \
-                                    vlen, xlen, vl);                                                               \
-        return 0;                                                                                                  \
-    }
-
-#define W_VX_OP(name, inner_op, sign)                                                                               \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                          \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,        \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)                 \
-    {                                                                                                               \
-        widening_vx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, \
-                                             vstart, vlen, xlen, vl);                                               \
-        return 0;                                                                                                   \
-    }
-
-#define W_WX_OP(name, inner_op, sign)                                                                               \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                          \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,        \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)                 \
-    {                                                                                                               \
-        widening_wx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, \
-                                             vstart, vlen, xlen, vl);                                               \
-        return 0;                                                                                                   \
-    }
-
-#define N_WX_OP(name, inner_op, sign)                                                                                \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                           \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,         \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)                  \
-    {                                                                                                                \
-        narrowing_wx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, \
-                                              vstart, vlen, xlen, vl);                                               \
-        return 0;                                                                                                    \
-    }
-
-#define F_VV_OP(name, inner_op)                                                                                        \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_fp_sew(decode_sew(vtype)))                                                                             \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        vv_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart,     \
-                                                  vlen, vl);                                                           \
-        return 0;                                                                                                      \
-    }
-
-#define W_F_VV_OP(name, inner_op)                                                                                      \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        widening_vv_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2,    \
-                                                           vstart, vlen, vl);                                          \
-        return 0;                                                                                                      \
-    }
-
-#define W_F_WV_OP(name, inner_op)                                                                                      \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        widening_wv_dispatch<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2,    \
-                                                           vstart, vlen, vl);                                          \
-        return 0;                                                                                                      \
-    }
-
-#define F_VF_OP(name, inner_op)                                                                                      \
-    uint8_t name(void *const vector_field, void *const float_scalar_field, uint16_t const vtype,                     \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,         \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t flen, uint8_t rounding_mode) \
-    {                                                                                                                \
-        if (!is_fp_sew(decode_sew(vtype)))                                                                           \
-        {                                                                                                            \
-            return illegal_instruction;                                                                              \
-        }                                                                                                            \
-        softfloat_exceptionFlags = 0;                                                                                \
-        softfloat_roundingMode = rounding_mode;                                                                      \
-        vf_dispatch<inner_op>(vector_field, float_scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, vstart,   \
-                              vlen, flen, vl);                                                                       \
-        return 0;                                                                                                    \
-    }
-
-#define W_F_VF_OP(name, inner_op)                                                                                      \
-    uint8_t name(void *const vector_field, void *const float_scalar_field, uint16_t const vtype,                       \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,           \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t flen, uint8_t rounding_mode)   \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        dispatch_iterate_widening_vf<inner_op>(vector_field, float_scalar_field, vtype, instruction_mask_bit, vd, vs2, \
-                                               rs1, vstart, vlen, flen, vl);                                           \
-        return 0;                                                                                                      \
-    }
-
-#define W_F_WF_OP(name, inner_op)                                                                                      \
-    uint8_t name(void *const vector_field, void *const float_scalar_field, uint16_t const vtype,                       \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,           \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t flen, uint8_t rounding_mode)   \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        dispatch_iterate_widening_wf<inner_op>(vector_field, float_scalar_field, vtype, instruction_mask_bit, vd, vs2, \
-                                               rs1, vstart, vlen, flen, vl);                                           \
-        return 0;                                                                                                      \
-    }
-
-#define F_V_UNARY_OP(name, inner_op)                                                                                   \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,                     \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_fp_sew(decode_sew(vtype)))                                                                             \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        dispatch_iterate_v_unary<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2,     \
-                                                               vstart, vlen, vl);                                      \
-        return 0;                                                                                                      \
-    }
-
-#define W_F_V_UNARY_OP(name, inner_op)                                                                                 \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,                     \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        widening_unary_dispatch<inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, vstart, vlen, vl);       \
-        return 0;                                                                                                      \
-    }
-
-#define N_F_V_UNARY_OP(name, inner_op)                                                                                 \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,                     \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
-        {                                                                                                              \
-            return illegal_instruction;                                                                                \
-        }                                                                                                              \
-        softfloat_exceptionFlags = 0;                                                                                  \
-        softfloat_roundingMode = rounding_mode;                                                                        \
-        narrowing_unary_dispatch<inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, vstart, vlen, vl);      \
-        return 0;                                                                                                      \
-    }
-
-#define VV_OP_MASKED_ONLY(name, inner_op, sign)                                                       \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs1, \
-                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)    \
-    {                                                                                                 \
-        vv_dispatch<sign, inner_op>(vector_field, vtype, 0, vd, vs1, vs2, vstart, vlen, vl);          \
-        return 0;                                                                                     \
-    }
-
-#define VX_OP_MASKED_ONLY(name, inner_op, sign)                                                                       \
+#define VX_OP_MASKED_ONLY(name, op, sign)                                                                             \
     uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype, uint8_t const vd,          \
                  uint8_t const vs2, uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl, \
                  uint8_t const xlen)                                                                                  \
     {                                                                                                                 \
-        vx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, 0, vd, vs2, rs1, vstart, vlen, xlen, vl);      \
-        return 0;                                                                                                     \
+        return elementwise_dispatch<Widths::Single, sign, IntSews, op>(                                               \
+            INSTRUCTION(0, FPRoundingMode::rnu), ScalarSource{ read_x(scalar_field, xlen, rs1) });                    \
+    }
+#define VI_OP_MASKED_ONLY(name, op, sign, extension)                                                  \
+    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs2, \
+                 uint8_t const imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)    \
+    {                                                                                                 \
+        return elementwise_dispatch<Widths::Single, sign, IntSews, op>(                               \
+            INSTRUCTION(0, FPRoundingMode::rnu), ScalarSource{ extend_immediate<extension>(imm) });   \
     }
 
-#define VI_OP_MASKED_ONLY(name, inner_op, sign, imm_extension)                                              \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs2,       \
-                 uint8_t const imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)          \
-    {                                                                                                       \
-        vi_dispatch<sign, imm_extension, inner_op>(vector_field, vtype, 0, vd, vs2, imm, vstart, vlen, vl); \
-        return 0;                                                                                           \
+#define VRED_OP_WIDTHS(name, widths, op, sign)                            \
+    uint8_t name(VV_PARAMS)                                               \
+    {                                                                     \
+        return reduce_dispatch<widths, sign, IntSewsFor<widths>, op>(     \
+            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), vs1); \
     }
+#define VRED_OP(name, op, sign) VRED_OP_WIDTHS(name, Widths::Single, op, sign)
+#define W_VRED_OP(name, op, sign) VRED_OP_WIDTHS(name, Widths::Widening, op, sign)
+
+#define MM_OP(name, op)                                                                                \
+    uint8_t name(VV_PARAMS)                                                                            \
+    {                                                                                                  \
+        return mask_logical_dispatch<op>(INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), vs1); \
+    }
+
+// Floating-point instructions: illegal for a SEW without a floating-point format (of 2 * SEW for the widening and
+// narrowing ones). They clear the exception flags and use the rounding mode given.
+template <Widths W>
+inline auto begin_fp(uint16_t const vtype, uint8_t const rounding_mode) -> bool
+{
+    auto const sew = decode_sew(vtype);
+    if (W == Widths::Single ? !is_fp_sew(sew) : !is_widening_fp_sew(sew))
+    {
+        return false;
+    }
+    softfloat_exceptionFlags = 0;
+    softfloat_roundingMode = rounding_mode;
+    return true;
+}
+
+#define FP_OP(name, params, widths, op, source)                                  \
+    uint8_t name(params, uint8_t const rounding_mode)                            \
+    {                                                                            \
+        if (!begin_fp<widths>(vtype, rounding_mode))                             \
+        {                                                                        \
+            return illegal_instruction;                                          \
+        }                                                                        \
+        elementwise_dispatch<widths, SignType::Unsigned, FpSewsFor<widths>, op>( \
+            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), source);     \
+        return 0;                                                                \
+    }
+
+#define FP_SCALAR                                                          \
+    ScalarSource                                                           \
+    {                                                                      \
+        get_float_scalar(float_scalar_field, decode_sew(vtype), flen, rs1) \
+    }
+
+#define F_VV_OP(name, op) FP_OP(name, VV_PARAMS, Widths::Single, op, VectorSource{ vs1 })
+#define W_F_VV_OP(name, op) FP_OP(name, VV_PARAMS, Widths::Widening, op, VectorSource{ vs1 })
+#define W_F_WV_OP(name, op) FP_OP(name, VV_PARAMS, Widths::WideVs2, op, VectorSource{ vs1 })
+#define F_VF_OP(name, op) FP_OP(name, VF_PARAMS, Widths::Single, op, FP_SCALAR)
+#define W_F_VF_OP(name, op) FP_OP(name, VF_PARAMS, Widths::Widening, op, FP_SCALAR)
+#define W_F_WF_OP(name, op) FP_OP(name, VF_PARAMS, Widths::WideVs2, op, FP_SCALAR)
+#define F_V_UNARY_OP(name, op) FP_OP(name, V_PARAMS, Widths::Single, op, NoSource{})
+#define W_F_V_UNARY_OP(name, op) FP_OP(name, V_PARAMS, Widths::Widening, op, NoSource{})
+#define N_F_V_UNARY_OP(name, op) FP_OP(name, V_PARAMS, Widths::Narrowing, op, NoSource{})
+
+#define VFRED_OP_WIDTHS(name, widths, op)                                   \
+    uint8_t name(VV_PARAMS, uint8_t const rounding_mode)                    \
+    {                                                                       \
+        if (!begin_fp<widths>(vtype, rounding_mode))                        \
+        {                                                                   \
+            return illegal_instruction;                                     \
+        }                                                                   \
+        reduce_dispatch<widths, SignType::Unsigned, FpSewsFor<widths>, op>( \
+            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), vs1);   \
+        return 0;                                                           \
+    }
+#define VFRED_OP(name, op) VFRED_OP_WIDTHS(name, Widths::Single, op)
+#define W_VFRED_OP(name, op) VFRED_OP_WIDTHS(name, Widths::Widening, op)
 
 // 11. Vector Integer Arithmetic Instructions
 // 11.1. Vector Single-Width Integer Add and Subtrac
@@ -907,22 +737,22 @@ VX_OP(vrsub_vx, rsub_int, SignType::Signed)
 VI_OP(vrsub_vi, rsub_int, SignType::Signed, ImmExtensionType::SignExtend)
 
 // 11.2. Vector Widening Integer Add/Subtract
-W_VV_OP(vwaddu_vv, add_int, SignType::Unsigned)
-W_VX_OP(vwaddu_vx, add_int, SignType::Unsigned)
-W_VV_OP(vwsubu_vv, sub_int, SignType::Unsigned)
-W_VX_OP(vwsubu_vx, sub_int, SignType::Unsigned)
-W_VV_OP(vwadd_vv, add_int, SignType::Signed)
-W_VX_OP(vwadd_vx, add_int, SignType::Signed)
-W_VV_OP(vwsub_vv, sub_int, SignType::Signed)
-W_VX_OP(vwsub_vx, sub_int, SignType::Signed)
-W_WV_OP(vwaddu_w_vv, add_int, SignType::Unsigned)
-W_WX_OP(vwaddu_w_vx, add_int, SignType::Unsigned)
-W_WV_OP(vwsubu_w_vv, sub_int, SignType::Unsigned)
-W_WX_OP(vwsubu_w_vx, sub_int, SignType::Unsigned)
-W_WV_OP(vwadd_w_vv, add_int, SignType::Signed)
-W_WX_OP(vwadd_w_vx, add_int, SignType::Signed)
-W_WV_OP(vwsub_w_vv, sub_int, SignType::Signed)
-W_WX_OP(vwsub_w_vx, sub_int, SignType::Signed)
+W_VV_OP(vwaddu_vv, wadd_int, SignType::Unsigned)
+W_VX_OP(vwaddu_vx, wadd_int, SignType::Unsigned)
+W_VV_OP(vwsubu_vv, wsub_int, SignType::Unsigned)
+W_VX_OP(vwsubu_vx, wsub_int, SignType::Unsigned)
+W_VV_OP(vwadd_vv, wadd_int, SignType::Signed)
+W_VX_OP(vwadd_vx, wadd_int, SignType::Signed)
+W_VV_OP(vwsub_vv, wsub_int, SignType::Signed)
+W_VX_OP(vwsub_vx, wsub_int, SignType::Signed)
+W_WV_OP(vwaddu_w_vv, wadd_w_int, SignType::Unsigned)
+W_WX_OP(vwaddu_w_vx, wadd_w_int, SignType::Unsigned)
+W_WV_OP(vwsubu_w_vv, wsub_w_int, SignType::Unsigned)
+W_WX_OP(vwsubu_w_vx, wsub_w_int, SignType::Unsigned)
+W_WV_OP(vwadd_w_vv, wadd_w_int, SignType::Signed)
+W_WX_OP(vwadd_w_vx, wadd_w_int, SignType::Signed)
+W_WV_OP(vwsub_w_vv, wsub_w_int, SignType::Signed)
+W_WX_OP(vwsub_w_vx, wsub_w_int, SignType::Signed)
 
 // 11.3. Vector Integer Extension
 uint8_t vext_vf(void *const vector_field, uint16_t const vtype, uint8_t const vm, uint8_t const vd, uint8_t const vs2,
@@ -1032,13 +862,13 @@ VI_OP(vsra_vi, sra_int, SignType::Signed, ImmExtensionType::ZeroExtend);
 VX_OP(vsra_vx, sra_int, SignType::Signed);
 
 // 11.7. Vector Narrowing Integer Right Shift Instructions
-N_WV_OP(vnsrl_wv, srl_int, SignType::Unsigned)
-N_WI_OP(vnsrl_wi, srl_int, SignType::Unsigned, ImmExtensionType::ZeroExtend)
-N_WX_OP(vnsrl_wx, srl_int, SignType::Unsigned)
+N_WV_OP(vnsrl_wv, nsrl_int, SignType::Unsigned)
+N_WI_OP(vnsrl_wi, nsrl_int, SignType::Unsigned, ImmExtensionType::ZeroExtend)
+N_WX_OP(vnsrl_wx, nsrl_int, SignType::Unsigned)
 
-N_WV_OP(vnsra_wv, sra_int, SignType::Signed)
-N_WI_OP(vnsra_wi, sra_int, SignType::Signed, ImmExtensionType::ZeroExtend)
-N_WX_OP(vnsra_wx, sra_int, SignType::Signed)
+N_WV_OP(vnsra_wv, nsra_int, SignType::Signed)
+N_WI_OP(vnsra_wi, nsra_int, SignType::Signed, ImmExtensionType::ZeroExtend)
+N_WX_OP(vnsra_wx, nsra_int, SignType::Signed)
 
 // 11.8. Vector Integer Compare Instructions
 VV_OP(vmseq_vv, eq_int, SignType::Signed)
@@ -1110,14 +940,14 @@ VV_OP(vrem_vv, rem_int, SignType::Signed)
 VX_OP(vrem_vx, rem_int, SignType::Signed)
 
 // 11.12. Vector Widening Integer Multiply Instructions
-W_VV_OP(vwmul_vv, mul_int, SignType::Signed)
-W_VX_OP(vwmul_vx, mul_int, SignType::Signed)
+W_VV_OP(vwmul_vv, wmul_int, SignType::Signed)
+W_VX_OP(vwmul_vx, wmul_int, SignType::Signed)
 
-W_VV_OP(vwmulu_vv, mulu_int, SignType::Unsigned)
-W_VX_OP(vwmulu_vx, mulu_int, SignType::Unsigned)
+W_VV_OP(vwmulu_vv, wmul_int, SignType::Unsigned)
+W_VX_OP(vwmulu_vx, wmul_int, SignType::Unsigned)
 
-W_VV_OP(vwmulsu_vv, mulsu_int, SignType::Signed)
-W_VX_OP(vwmulsu_vx, mulsu_int, SignType::Signed)
+W_VV_OP(vwmulsu_vv, wmulsu_int, SignType::Signed)
+W_VX_OP(vwmulsu_vx, wmulsu_int, SignType::Signed)
 
 // 11.13. Vector Single-Width Integer Multiply-Add Instructions
 VV_OP(vmacc_vv, macc, SignType::Signed)
@@ -1133,16 +963,16 @@ VV_OP(vnmsub_vv, nmsub, SignType::Signed)
 VX_OP(vnmsub_vx, nmsub, SignType::Signed)
 
 // 11.14. Vector Widening Integer Multiply-Add Instructions
-W_VV_OP(vwmaccu_vv, macc, SignType::Unsigned)
-W_VX_OP(vwmaccu_vx, macc, SignType::Unsigned)
+W_VV_OP(vwmaccu_vv, wmacc, SignType::Unsigned)
+W_VX_OP(vwmaccu_vx, wmacc, SignType::Unsigned)
 
-W_VV_OP(vwmacc_vv, macc, SignType::Signed)
-W_VX_OP(vwmacc_vx, macc, SignType::Signed)
+W_VV_OP(vwmacc_vv, wmacc, SignType::Signed)
+W_VX_OP(vwmacc_vx, wmacc, SignType::Signed)
 
-W_VV_OP(vwmaccsu_vv, maccsu, SignType::Signed)
-W_VX_OP(vwmaccsu_vx, maccsu, SignType::Signed)
+W_VV_OP(vwmaccsu_vv, wmaccsu, SignType::Signed)
+W_VX_OP(vwmaccsu_vx, wmaccsu, SignType::Signed)
 
-W_VX_OP(vwmaccus_vx, maccus, SignType::Signed)
+W_VX_OP(vwmaccus_vx, wmaccus, SignType::Signed)
 
 // 11.15. Vector Integer Merge Instructions
 VV_OP_MASKED_ONLY(vmerge_vv, merge, SignType::Unsigned)
@@ -1203,161 +1033,54 @@ uint8_t vmv_vx(void *const vector_field, void *const scalar_field, uint16_t cons
 }
 
 // 12. Vector Fixed-Point Arithmetic Instructions
-#define SAT_FP_VV_OP(name, inner_op, sign)                                                                             \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)  \
-    {                                                                                                                  \
-        return sat_vv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen,  \
-                                               vl);                                                                    \
-    }
+VV_OP(vsaddu_vv, saddu, SignType::Unsigned)
+VI_OP(vsaddu_vi, saddu, SignType::Unsigned, ImmExtensionType::SignExtend)
+VX_OP(vsaddu_vx, saddu, SignType::Unsigned)
 
-#define SAT_FP_VI_OP(name, inner_op, sign, imm_extension)                                                              \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint8_t const immediate, uint16_t const vstart, uint32_t const vlen,               \
-                 uint32_t const vl)                                                                                    \
-    {                                                                                                                  \
-        return sat_vi_dispatch<sign, imm_extension, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2,      \
-                                                              immediate, vstart, vlen, vl);                            \
-    }
+VV_OP(vsadd_vv, sadd, SignType::Signed)
+VI_OP(vsadd_vi, sadd, SignType::Signed, ImmExtensionType::SignExtend)
+VX_OP(vsadd_vx, sadd, SignType::Signed)
 
-#define SAT_FP_VX_OP(name, inner_op, sign)                                                                            \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                            \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,          \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)                   \
-    {                                                                                                                 \
-        return sat_vx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, \
-                                               vstart, vlen, xlen, vl);                                               \
-    }
+VV_OP(vssubu_vv, ssubu, SignType::Unsigned)
+VX_OP(vssubu_vx, ssubu, SignType::Unsigned)
 
-#define ROUND_FP_VV_OP(name, inner_op, sign)                                                                           \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);                                               \
-        vv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart, vlen, vl);        \
-        return 0;                                                                                                      \
-    }
-
-#define ROUND_FP_VI_OP(name, inner_op, sign, imm_extension)                                                            \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint8_t const immediate, uint16_t const vstart, uint32_t const vlen,               \
-                 uint32_t const vl, uint8_t const rounding_mode)                                                       \
-    {                                                                                                                  \
-        g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);                                               \
-        vi_dispatch<sign, imm_extension, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, immediate,      \
-                                                   vstart, vlen, vl);                                                  \
-        return 0;                                                                                                      \
-    }
-
-#define ROUND_FP_VX_OP(name, inner_op, sign)                                                                       \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                         \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,       \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen,                \
-                 uint8_t const rounding_mode)                                                                      \
-    {                                                                                                              \
-        g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);                                           \
-        vx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2, rs1, vstart, \
-                                    vlen, xlen, vl);                                                               \
-        return 0;                                                                                                  \
-    }
-
-#define NARROWING_SAT_ROUND_FP_WV_OP(name, inner_op, sign)                                                             \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,  \
-                 uint8_t const rounding_mode)                                                                          \
-    {                                                                                                                  \
-        g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);                                               \
-        return narrowing_sat_wv_dispatch<sign, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2,      \
-                                                         vstart, vlen, vl);                                            \
-    }
-
-#define NARROWING_SAT_ROUND_FP_WI_OP(name, inner_op, sign, imm_extension)                                              \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
-                 uint8_t const vs2, uint8_t const immediate, uint16_t const vstart, uint32_t const vlen,               \
-                 uint32_t const vl, uint8_t const rounding_mode)                                                       \
-    {                                                                                                                  \
-        g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);                                               \
-        return narrowing_sat_wi_dispatch<sign, imm_extension, inner_op>(vector_field, vtype, instruction_mask_bit, vd, \
-                                                                        vs2, immediate, vstart, vlen, vl);             \
-    }
-
-#define NARROWING_SAT_ROUND_FP_WX_OP(name, inner_op, sign)                                                            \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype,                            \
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,          \
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen,                   \
-                 uint8_t const rounding_mode)                                                                         \
-    {                                                                                                                 \
-        g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);                                              \
-        return narrowing_sat_wx_dispatch<sign, inner_op>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, \
-                                                         vs2, rs1, vstart, vlen, xlen, vl);                           \
-    }
-
-// 12.1. Vector Single-Width Saturating Add and Subtract
-SAT_FP_VV_OP(vsaddu_vv, saddu, SignType::Unsigned)
-SAT_FP_VI_OP(vsaddu_vi, saddu, SignType::Unsigned, ImmExtensionType::SignExtend)
-SAT_FP_VX_OP(vsaddu_vx, saddu, SignType::Unsigned)
-
-SAT_FP_VV_OP(vsadd_vv, sadd, SignType::Signed)
-SAT_FP_VI_OP(vsadd_vi, sadd, SignType::Signed, ImmExtensionType::SignExtend)
-SAT_FP_VX_OP(vsadd_vx, sadd, SignType::Signed)
-
-SAT_FP_VV_OP(vssubu_vv, ssubu, SignType::Unsigned)
-SAT_FP_VX_OP(vssubu_vx, ssubu, SignType::Unsigned)
-
-SAT_FP_VV_OP(vssub_vv, ssub, SignType::Signed)
-SAT_FP_VX_OP(vssub_vx, ssub, SignType::Signed)
+VV_OP(vssub_vv, ssub, SignType::Signed)
+VX_OP(vssub_vx, ssub, SignType::Signed)
 
 // 12.2. Vector Single-Width Averaging Add and Subtract
-ROUND_FP_VV_OP(vaaddu_vv, aaddu, SignType::Unsigned)
-ROUND_FP_VX_OP(vaaddu_vx, aaddu, SignType::Unsigned)
+ROUND_VV_OP(vaaddu_vv, aaddu, SignType::Unsigned)
+ROUND_VX_OP(vaaddu_vx, aaddu, SignType::Unsigned)
 
-ROUND_FP_VV_OP(vaadd_vv, aadd, SignType::Signed)
-ROUND_FP_VX_OP(vaadd_vx, aadd, SignType::Signed)
+ROUND_VV_OP(vaadd_vv, aadd, SignType::Signed)
+ROUND_VX_OP(vaadd_vx, aadd, SignType::Signed)
 
-ROUND_FP_VV_OP(vasubu_vv, asubu, SignType::Unsigned)
-ROUND_FP_VX_OP(vasubu_vx, asubu, SignType::Unsigned)
+ROUND_VV_OP(vasubu_vv, asubu, SignType::Unsigned)
+ROUND_VX_OP(vasubu_vx, asubu, SignType::Unsigned)
 
-ROUND_FP_VV_OP(vasub_vv, asub, SignType::Signed)
-ROUND_FP_VX_OP(vasub_vx, asub, SignType::Signed)
+ROUND_VV_OP(vasub_vv, asub, SignType::Signed)
+ROUND_VX_OP(vasub_vx, asub, SignType::Signed)
 
 // 12.3. Vector Single-Width Fractional Multiply with Rounding and Saturation
-uint8_t vsmul_vv(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd,
-                 uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,
-                 uint8_t const rounding_mode)
-{
-    g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);
-    return sat_vv_dispatch<SignType::Signed, smul>(vector_field, vtype, instruction_mask_bit, vd, vs1, vs2, vstart,
-                                                   vlen, vl);
-}
-
-uint8_t vsmul_vx(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                 uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                 uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen,
-                 uint8_t const rounding_mode)
-{
-    g_fp_rounding_mode = static_cast<FPRoundingMode>(rounding_mode);
-    return sat_vx_dispatch<SignType::Signed, smul>(vector_field, scalar_field, vtype, instruction_mask_bit, vd, vs2,
-                                                   rs1, vstart, vlen, xlen, vl);
-}
+ROUND_VV_OP(vsmul_vv, smul, SignType::Signed)
+ROUND_VX_OP(vsmul_vx, smul, SignType::Signed)
 
 // 12.4. Vector Single-Width Scaling Shift Instructions
-ROUND_FP_VV_OP(vssrl_vv, ssrl, SignType::Unsigned)
-ROUND_FP_VX_OP(vssrl_vx, ssrl, SignType::Unsigned)
-ROUND_FP_VI_OP(vssrl_vi, ssrl, SignType::Unsigned, ImmExtensionType::ZeroExtend)
+ROUND_VV_OP(vssrl_vv, ssrl, SignType::Unsigned)
+ROUND_VX_OP(vssrl_vx, ssrl, SignType::Unsigned)
+ROUND_VI_OP(vssrl_vi, ssrl, SignType::Unsigned, ImmExtensionType::ZeroExtend)
 
-ROUND_FP_VV_OP(vssra_vv, ssra, SignType::Signed)
-ROUND_FP_VX_OP(vssra_vx, ssra, SignType::Signed)
-ROUND_FP_VI_OP(vssra_vi, ssra, SignType::Signed, ImmExtensionType::ZeroExtend)
+ROUND_VV_OP(vssra_vv, ssra, SignType::Signed)
+ROUND_VX_OP(vssra_vx, ssra, SignType::Signed)
+ROUND_VI_OP(vssra_vi, ssra, SignType::Signed, ImmExtensionType::ZeroExtend)
 
 // 12.5. Vector Narrowing Fixed-Point Clip Instructions
-NARROWING_SAT_ROUND_FP_WV_OP(vnclipu_wv, clipu, SignType::Unsigned)
-NARROWING_SAT_ROUND_FP_WX_OP(vnclipu_wx, clipu, SignType::Unsigned)
-NARROWING_SAT_ROUND_FP_WI_OP(vnclipu_wi, clipu, SignType::Unsigned, ImmExtensionType::ZeroExtend)
+ROUND_N_WV_OP(vnclipu_wv, clipu, SignType::Unsigned)
+ROUND_N_WX_OP(vnclipu_wx, clipu, SignType::Unsigned)
+ROUND_N_WI_OP(vnclipu_wi, clipu, SignType::Unsigned, ImmExtensionType::ZeroExtend)
 
-NARROWING_SAT_ROUND_FP_WV_OP(vnclip_wv, clip, SignType::Signed)
-NARROWING_SAT_ROUND_FP_WX_OP(vnclip_wx, clip, SignType::Signed)
-NARROWING_SAT_ROUND_FP_WI_OP(vnclip_wi, clip, SignType::Signed, ImmExtensionType::ZeroExtend)
+ROUND_N_WV_OP(vnclip_wv, clip, SignType::Signed)
+ROUND_N_WX_OP(vnclip_wx, clip, SignType::Signed)
+ROUND_N_WI_OP(vnclip_wi, clip, SignType::Signed, ImmExtensionType::ZeroExtend)
 
 // 13. Vector Floating-Point Instructions
 // 13.2. Vector Single-Width Floating-Point Add/Subtract Instructions
@@ -1488,7 +1211,8 @@ uint8_t vfmerge_vfm(void *const vector_field, void *const float_scalar_field, ui
     {
         return illegal_instruction;
     }
-    vf_dispatch<merge>(vector_field, float_scalar_field, vtype, 0, vd, vs2, rs1, vstart, vlen, flen, vl);
+    elementwise_dispatch<Widths::Single, SignType::Unsigned, FpSews, merge>(INSTRUCTION(0, FPRoundingMode::rnu),
+                                                                            FP_SCALAR);
     return 0;
 }
 
@@ -1556,8 +1280,8 @@ uint8_t vfncvt_rod_f_f_w(void *const vector_field, uint16_t const vtype, uint8_t
     }
     softfloat_exceptionFlags = 0;
     softfloat_roundingMode = softfloat_round_odd;
-    narrowing_unary_dispatch<convert_narrowing_f_f>(vector_field, vtype, instruction_mask_bit, vd, vs2, vstart, vlen,
-                                                    vl);
+    elementwise_dispatch<Widths::Narrowing, SignType::Unsigned, WideFpSews, convert_narrowing_f_f>(
+        INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), NoSource{});
     return 0;
 }
 
@@ -1573,8 +1297,8 @@ VRED_OP(vredor_vs, or_int, SignType::Signed)
 VRED_OP(vredxor_vs, xor_int, SignType::Signed)
 
 // 14.2. Vector Widening Integer Reduction Instructions
-W_VRED_OP(vwredsumu_vs, add_int, SignType::Unsigned)
-W_VRED_OP(vwredsum_vs, add_int, SignType::Signed)
+W_VRED_OP(vwredsumu_vs, wadd_w_int, SignType::Unsigned)
+W_VRED_OP(vwredsum_vs, wadd_w_int, SignType::Signed)
 
 // 14.3. Vector Single-Width Floating-Point Reduction Instructions
 VFRED_OP(vfredosum_vs, add_float)
@@ -1588,14 +1312,14 @@ W_VFRED_OP(vfwredusum_vs, wadd_w_float)
 
 // 15. Vector Mask Instructions
 // 15.1. Vector Mask-Register Logical Instructions
-VV_OP(vmand_mm, and_mask, SignType::Unsigned)
-VV_OP(vmnand_mm, nand_mask, SignType::Unsigned)
-VV_OP(vmandn_mm, andn_mask, SignType::Unsigned)
-VV_OP(vmxor_mm, xor_mask, SignType::Unsigned)
-VV_OP(vmor_mm, or_mask, SignType::Unsigned)
-VV_OP(vmnor_mm, nor_mask, SignType::Unsigned)
-VV_OP(vmorn_mm, orn_mask, SignType::Unsigned)
-VV_OP(vmxnor_mm, xnor_mask, SignType::Unsigned)
+MM_OP(vmand_mm, and_mask)
+MM_OP(vmnand_mm, nand_mask)
+MM_OP(vmandn_mm, andn_mask)
+MM_OP(vmxor_mm, xor_mask)
+MM_OP(vmor_mm, or_mask)
+MM_OP(vmnor_mm, nor_mask)
+MM_OP(vmorn_mm, orn_mask)
+MM_OP(vmxnor_mm, xnor_mask)
 
 // 15.2. Vector count population in mask vcpop.m
 uint8_t vcpop_m(void *const vector_field, void *const scalar_field, [[maybe_unused]] uint16_t const vtype,
@@ -2550,523 +2274,7 @@ inline constexpr void store_element_bit(Elm *const dest, unsigned const word_ind
                                         (static_cast<U>(bit) << bit_pos));
 }
 
-// ---------------------------------------------------------------------------
-// Word-level masked iteration
-//
-// RVV masks are stored as a flat bit array over the vector register file: the
-// mask bit for element `i` lives at `vector_elements[i / sew]` bit `i % sew`.
-// Because the element type width equals `Sew`, a whole mask word of `Sew` lanes
-// is exactly one element `vector_elements[g]`. We exploit this to process a
-// group of `Sew` lanes at once:
-//   * word == 0        -> every lane is inactive, skip the whole group (free),
-//   * word == all ones -> every lane is active, run the body in a straight-line
-//                         (branch-free, auto-vectorisable) inner loop,
-//   * otherwise        -> per-lane fallback (identical to the old behaviour).
-//
-// `Grouped` is true only for masked (non-"mask-as-data") instructions, where an
-// inactive lane must be left untouched. Mask-as-data and unmasked instructions
-// use `Grouped == false` and simply run the body once per lane.
-template <typename Elm, unsigned Sew, bool Grouped, typename Cb>
-inline constexpr void mask_foreach(Elm const *const vf, std::size_t const lo, std::size_t const hi, Cb &&cb)
-{
-    if constexpr (!Grouped)
-    {
-        for (std::size_t i = lo; i < hi; ++i)
-            cb(i);
-        return;
-    }
-
-    if (hi <= lo)
-        return;
-    using U = std::make_unsigned_t<Elm>;
-    constexpr U full = static_cast<U>(~static_cast<U>(0));
-    std::size_t const g_first = lo / Sew;
-    std::size_t const g_last = (hi - 1) / Sew;
-
-    // Tier 1: a fully-active mask (the ideal dense case) degrades cleanly to the
-    // flat unmasked loop, so the compiler auto-vectorises it exactly as well.
-    {
-        bool all = true;
-        for (std::size_t g = g_first; g <= g_last; ++g)
-            if (static_cast<U>(vf[g]) != full)
-            {
-                all = false;
-                break;
-            }
-        if (all)
-        {
-            for (std::size_t i = lo; i < hi; ++i)
-                cb(i);
-            return;
-        }
-    }
-
-    // Tier 2: skip all-zero words wholesale; otherwise run the body for every
-    // active lane. Mixed words fall back to the per-lane behaviour.
-    for (std::size_t g = g_first; g <= g_last; ++g)
-    {
-        U const w = static_cast<U>(vf[g]);
-        if (w == 0)
-        {
-            continue;
-        }
-        std::size_t const g0 = g * Sew;
-        std::size_t const b0 = g0 < lo ? lo : g0;
-        std::size_t const b1 = (g0 + Sew) < hi ? (g0 + Sew) : hi;
-        for (std::size_t i = b0; i < b1; ++i)
-            if (static_cast<bool>((w >> (i - g0)) & 1))
-                cb(i);
-    }
-}
-
 // Iterator definitions
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void reduce_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                     unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    uint64_t reduction_accumulator = vector_elements[vs1_base];
-    if (vl == 0)
-    {
-        return;
-    }
-
-    constexpr bool grouped = (Mask == MaskType::Masked);
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                reduction_accumulator = Op(reduction_accumulator, vector_elements[vs2_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                reduction_accumulator =
-                    Op(reduction_accumulator, vector_elements[vs2_base + i], static_cast<SewType>(sew));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for reduce");
-            }
-        });
-    vector_elements[vd_base] = reduction_accumulator;
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void widening_reduce_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                              unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    using WideType = TypeWidener<VectorElementType>::wide_type;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    auto *const wide_elements = static_cast<WideType *>(vector_field);
-    uint64_t reduction_accumulator = wide_elements[vs1_base];
-    if (vl == 0)
-    {
-        return;
-    }
-
-    constexpr bool grouped = (Mask == MaskType::Masked);
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                reduction_accumulator = Op(reduction_accumulator, vector_elements[vs2_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                reduction_accumulator =
-                    Op(reduction_accumulator, vector_elements[vs2_base + i], static_cast<SewType>(sew));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for widening reduce");
-            }
-        });
-    wide_elements[vd_base] = reduction_accumulator;
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void vv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                 unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                // Casting signed to larger unsigned will sign extend.
-                // As vector elements can be interpreted as int or uint, this should already take care of
-                // signed/unsigned instructions
-                vector_elements[vd_base + i] = Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                vector_elements[vd_base + i] =
-                    Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i], static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpMaskData>)
-            {
-                if constexpr (Mask == MaskType::Unmasked)
-                {
-                    // Instantiated, but not reachable: the entry points of these instructions (vmerge, vadc,
-                    // vsbc) always pass masked. Write nothing.
-                    return;
-                }
-                auto const mask_data_bit = static_cast<Bit>((vector_elements[i / sew] >> (i % sew)) & 1);
-                vector_elements[vd_base + i] =
-                    Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i], mask_data_bit);
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOp>)
-            {
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew,
-                                  Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i]));
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOpSewData>)
-            {
-                store_element_bit(
-                    vector_elements, vd_base + (i / sew), i % sew,
-                    Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i], static_cast<SewType>(sew)));
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOpSewMaskData>)
-            {
-                // vmadc & vmsbc: If instruction is masked, use mask bit as carry/borrow, otherwise don't use mask data.
-                auto const mask_data_bit =
-                    (Mask == MaskType::Masked) && static_cast<bool>((vector_elements[i / sew] >> (i % sew)) & 1);
-
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew,
-                                  Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i],
-                                     static_cast<SewType>(sew), mask_data_bit));
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOp>)
-            {
-                // Accumulator instructions have vs2 and vs1 elements switched compared to e.g. vadd.vv
-                // I.e. here vs2 is rhs and vs1 lhs
-                vector_elements[vd_base + i] =
-                    Op(vector_elements[vs1_base + i], vector_elements[vs2_base + i], vector_elements[vd_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOpSewData>)
-            {
-                // Accumulator instructions have vs2 and vs1 elements switched compared to e.g. vadd.vv
-                // I.e. here vs2 is rhs and vs1 lhs
-                vector_elements[vd_base + i] = Op(vector_elements[vs1_base + i], vector_elements[vs2_base + i],
-                                                  vector_elements[vd_base + i], static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, MaskOp>)
-            {
-                Bit const lhs = static_cast<Bit>((vector_elements[vs2_base + (i / sew)] >> (i % sew)) & 1);
-                Bit const rhs = static_cast<Bit>((vector_elements[vs1_base + (i / sew)] >> (i % sew)) & 1);
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew, Op(lhs, rhs));
-            }
-            else if constexpr (std::is_same_v<OpType, AveragingOpSewData>)
-            {
-                vector_elements[vd_base + i] = Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i],
-                                                  static_cast<SewType>(sew), g_fp_rounding_mode);
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for vv");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void widening_vv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                          unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                wide_elements[vd_base + i] = Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                wide_elements[vd_base + i] =
-                    Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i], static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOp>)
-            {
-                // Accumulator instructions have vs2 and vs1 elements switched compared to e.g. vadd.vv
-                // I.e. here vs2 is rhs and vs1 lhs
-                wide_elements[vd_base + i] =
-                    Op(vector_elements[vs1_base + i], vector_elements[vs2_base + i], wide_elements[vd_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOpSewData>)
-            {
-                // Accumulator instructions have vs2 and vs1 elements switched compared to e.g. vadd.vv
-                // I.e. here vs2 is rhs and vs1 lhs
-                wide_elements[vd_base + i] = Op(vector_elements[vs1_base + i], vector_elements[vs2_base + i],
-                                                wide_elements[vd_base + i], static_cast<SewType>(sew));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for widening vv");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void widening_wv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                          unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                wide_elements[vd_base + i] = Op(wide_elements[vs2_base + i], vector_elements[vs1_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                wide_elements[vd_base + i] =
-                    Op(wide_elements[vs2_base + i], vector_elements[vs1_base + i], static_cast<SewType>(sew));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for widening wx (or not implemented)");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void narrowing_wv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                           unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                // Narrowing Shifts need 2*SEW (to mask of log2(2*SEW) bits of the shift amount)
-                vector_elements[vd_base + i] =
-                    Op(wide_elements[vs2_base + i], vector_elements[vs1_base + i], static_cast<SewType>(sew * 2));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for narrowing wv (or not implemented)");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void narrowing_wxi_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                            unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                // Narrowing Shifts need 2*SEW (to mask of log2(2*SEW) bits of the shift amount)
-                vector_elements[vd_base + i] = Op(wide_elements[vs2_base + i], scalar, static_cast<SewType>(sew * 2));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for narrowing wxi (or not implemented)");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void vxi_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                  unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                vector_elements[vd_base + i] = Op(vector_elements[vs2_base + i], scalar);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                vector_elements[vd_base + i] = Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpMaskData>)
-            {
-                if constexpr (Mask == MaskType::Unmasked)
-                {
-                    // Instantiated, but not reachable: the entry points of these instructions (vmerge, vadc,
-                    // vsbc) always pass masked. Write nothing.
-                    return;
-                }
-                auto const mask_data_bit = static_cast<Bit>((vector_elements[i / sew] >> (i % sew)) & 1);
-                vector_elements[vd_base + i] = Op(vector_elements[vs2_base + i], scalar, mask_data_bit);
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOp>)
-            {
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew,
-                                  Op(vector_elements[vs2_base + i], scalar));
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOpSewData>)
-            {
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew,
-                                  Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew)));
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOpMaskData>)
-            {
-                // vmadc & vmsbc: If instruction is masked, use mask bit as carry/borrow, otherwise don't use mask data.
-                auto const mask_data_bit =
-                    (Mask == MaskType::Masked) && static_cast<bool>((vector_elements[i / sew] >> (i % sew)) & 1);
-
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew,
-                                  Op(vector_elements[vs2_base + i], scalar, mask_data_bit));
-            }
-            else if constexpr (std::is_same_v<OpType, BitResultOpSewMaskData>)
-            {
-                // vmadc & vmsbc: If instruction is masked, use mask bit as carry/borrow, otherwise don't use mask data.
-                auto const mask_data_bit =
-                    (Mask == MaskType::Masked) && static_cast<bool>((vector_elements[i / sew] >> (i % sew)) & 1);
-
-                store_element_bit(vector_elements, vd_base + (i / sew), i % sew,
-                                  Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew), mask_data_bit));
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOp>)
-            {
-                // Accumulator instructions have vs2 and vs1 elements switched compared to e.g. vadd.vv
-                // I.e. here vs2 is rhs and the scalar is lhs
-                vector_elements[vd_base + i] = Op(scalar, vector_elements[vs2_base + i], vector_elements[vd_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOpSewData>)
-            {
-                // Accumulator instructions have vs2 and vs1 elements switched compared to e.g. vadd.vv
-                // I.e. here vs2 is rhs and vs1 lhs
-                vector_elements[vd_base + i] =
-                    Op(scalar, vector_elements[vs2_base + i], vector_elements[vd_base + i], static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, AveragingOpSewData>)
-            {
-                vector_elements[vd_base + i] =
-                    Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew), g_fp_rounding_mode);
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for vxi (or not implemented)");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void widening_vx_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                          unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                wide_elements[vd_base + i] = Op(vector_elements[vs2_base + i], scalar);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                wide_elements[vd_base + i] = Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew));
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOp>)
-            {
-                wide_elements[vd_base + i] = Op(scalar, vector_elements[vs2_base + i], wide_elements[vd_base + i]);
-            }
-            else if constexpr (std::is_same_v<OpType, AccumulatorOpSewData>)
-            {
-                wide_elements[vd_base + i] =
-                    Op(scalar, vector_elements[vs2_base + i], wide_elements[vd_base + i], static_cast<SewType>(sew));
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for widening vx");
-            }
-        });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void widening_wx_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                          unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base)
-{
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-    constexpr auto wide_sew = sizeof(WideElementType) * 8;
-
-    constexpr bool grouped = (Mask == MaskType::Masked);
-    mask_foreach<WideElementType, wide_sew, grouped>(
-        wide_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, ValueResultOp>)
-            {
-                wide_elements[vd_base + i] = Op(wide_elements[vs2_base + i], scalar);
-            }
-            else if constexpr (std::is_same_v<OpType, ValueResultOpSewData>)
-            {
-                constexpr auto sew = static_cast<SewType>(sizeof(VectorElementType) * 8);
-                wide_elements[vd_base + i] = Op(wide_elements[vs2_base + i], scalar, sew);
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for widening wx");
-            }
-        });
-}
 
 template <typename SourceType, typename DestType, MaskType Masked>
     requires ValidVectorElementType<SourceType> and ValidVectorElementType<DestType>
@@ -3080,30 +2288,6 @@ inline constexpr void vext_iterate(void *const vector_field, uint16_t const vsta
     mask_foreach<DestType, sew, grouped>(
         dest_elements, vstart, vl,
         [&](size_t i) { dest_elements[vd_base + i] = static_cast<DestType>(source_elements[vs2_base + i]); });
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr void unary_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                    unsigned const vd_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(vector_elements, vstart, vl,
-                                                  [&](size_t i)
-                                                  {
-                                                      if constexpr (std::is_same_v<OpType, UnaryOpSewData>)
-                                                      {
-                                                          vector_elements[vd_base + i] = Op(
-                                                              vector_elements[vs2_base + i], static_cast<SewType>(sew));
-                                                      }
-                                                      else
-                                                      {
-                                                          static_assert(false, "Invalid operation for unary");
-                                                      }
-                                                  });
 }
 
 template <SxfType Sxf, MaskType Mask>
@@ -3150,674 +2334,6 @@ inline constexpr void sxf_iterate(void *const vector_field, unsigned const vd, u
         });
 }
 
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool sat_vv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                     unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    auto sat = false;
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, SatResultOp>)
-            {
-                // Casting signed to larger unsigned will sign extend.
-                // As vector elements can be interpreted as int or uint, this should already take care of
-                // signed/unsigned instructions
-                auto const sat_result =
-                    Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i], static_cast<SewType>(sew));
-
-                vector_elements[vd_base + i] = sat_result.result;
-                sat |= sat_result.sat;
-            }
-            else if constexpr (std::is_same_v<OpType, AveragingSatResultOp>)
-            {
-                auto const sat_result = Op(vector_elements[vs2_base + i], vector_elements[vs1_base + i],
-                                           static_cast<SewType>(sew), g_fp_rounding_mode);
-
-                vector_elements[vd_base + i] = sat_result.result;
-                sat |= sat_result.sat;
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for sat vv (or not implemented)");
-            }
-        });
-    return sat;
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool narrowing_sat_wv_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                               unsigned const vd_base, unsigned const vs1_base, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-    auto sat = false;
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, AveragingSatResultOp>)
-            {
-                auto const sat_result = Op(wide_elements[vs2_base + i], vector_elements[vs1_base + i],
-                                           static_cast<SewType>(2 * sew), g_fp_rounding_mode);
-
-                vector_elements[vd_base + i] = sat_result.result;
-                sat |= sat_result.sat;
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for narrowing sat vv (or not implemented)");
-            }
-        });
-    return sat;
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool sat_vxi_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                      unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    auto sat = false;
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, SatResultOp>)
-            {
-                // Casting signed to larger unsigned will sign extend.
-                // As vector elements can be interpreted as int or uint, this should already take care of
-                // signed/unsigned instructions
-                auto const sat_result = Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew));
-
-                vector_elements[vd_base + i] = sat_result.result;
-                sat |= sat_result.sat;
-            }
-            else if constexpr (std::is_same_v<OpType, AveragingSatResultOp>)
-            {
-                auto const sat_result =
-                    Op(vector_elements[vs2_base + i], scalar, static_cast<SewType>(sew), g_fp_rounding_mode);
-
-                vector_elements[vd_base + i] = sat_result.result;
-                sat |= sat_result.sat;
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for sat vv (or not implemented)");
-            }
-        });
-    return sat;
-}
-
-template <typename VectorElementType, MaskType Mask, auto Op, typename OpType>
-    requires ValidVectorElementType<VectorElementType> and ValidOperation<OpType>
-inline constexpr bool narrowing_sat_wxi_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
-                                                unsigned const vd_base, uint64_t const scalar, unsigned const vs2_base)
-{
-    constexpr auto sew = sizeof(VectorElementType) * 8;
-    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
-    using WideElementType = TypeWidener<VectorElementType>::wide_type;
-    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
-    auto sat = false;
-
-    constexpr bool grouped = (Mask == MaskType::Masked) && !MaskDataOp<OpType>;
-    mask_foreach<VectorElementType, sew, grouped>(
-        vector_elements, vstart, vl,
-        [&](size_t i)
-        {
-            if constexpr (std::is_same_v<OpType, AveragingSatResultOp>)
-            {
-                auto const sat_result =
-                    Op(wide_elements[vs2_base + i], scalar, static_cast<SewType>(2 * sew), g_fp_rounding_mode);
-
-                vector_elements[vd_base + i] = sat_result.result;
-                sat |= sat_result.sat;
-            }
-            else
-            {
-                static_assert(false, "Invalid operation for narrowing sat vxi (or not implemented)");
-            }
-        });
-    return sat;
-}
-
-// Dispatcher definitions
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void vv_dispatch(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                  uint8_t const vd, uint8_t const vs1, uint8_t const vs2, uint16_t const vstart,
-                                  uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                vv_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs1_base_or_scalar,
-                                                          vs2_base);
-                            });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void reduce_dispatch(void *const vector_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                      uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                reduce_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs1_base_or_scalar,
-                                                              vs2_base);
-                            });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr bool sat_vv_dispatch(void *const vector_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                      uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    bool sat_flag = false;
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                sat_flag = sat_vv_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                         vs1_base_or_scalar, vs2_base);
-                            });
-    return sat_flag;
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr bool narrowing_sat_wv_dispatch(void *const vector_field, uint16_t const vtype,
-                                                uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                                uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
-                                                uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    bool sat_flag = false;
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     sat_flag = narrowing_sat_wv_iterate<Elm, Mask, Op>(
-                                         vector_field, vstart, vl, vd_base, vs1_base_or_scalar, vs2_base);
-                                 });
-    return sat_flag;
-}
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType>
-inline constexpr bool sat_vi_dispatch(void *const vector_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                      uint8_t immediate, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    uint64_t vs1_base_or_scalar = immediate;
-    if constexpr (ImmExtension == ImmExtensionType::SignExtend)
-    {
-        vs1_base_or_scalar = sign_extend_immediate(vs1_base_or_scalar);
-    }
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    bool sat_flag = false;
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                sat_flag = sat_vxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                          vs1_base_or_scalar, vs2_base);
-                            });
-    return sat_flag;
-}
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType>
-inline constexpr bool narrowing_sat_wi_dispatch(void *const vector_field, uint16_t const vtype,
-                                                uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                                uint8_t immediate, uint16_t const vstart, uint32_t const vlen,
-                                                uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    uint64_t vs1_base_or_scalar = immediate;
-    if constexpr (ImmExtension == ImmExtensionType::SignExtend)
-    {
-        vs1_base_or_scalar = sign_extend_immediate(vs1_base_or_scalar);
-    }
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    bool sat_flag = false;
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     sat_flag = narrowing_sat_wxi_iterate<Elm, Mask, Op>(
-                                         vector_field, vstart, vl, vd_base, vs1_base_or_scalar, vs2_base);
-                                 });
-    return sat_flag;
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr bool sat_vx_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                      uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                      uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                      uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    auto const vs1_base_or_scalar = get_scalar<Sign>(scalar_field, sew, xlen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    bool sat_flag = false;
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                sat_flag = sat_vxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                          vs1_base_or_scalar, vs2_base);
-                            });
-    return sat_flag;
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr bool narrowing_sat_wx_dispatch(void *const vector_field, void *const scalar_field,
-                                                uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                                uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                                                uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                                uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    auto const vs1_base_or_scalar = get_scalar<Sign>(scalar_field, sew, xlen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    bool sat_flag = false;
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     sat_flag = narrowing_sat_wxi_iterate<Elm, Mask, Op>(
-                                         vector_field, vstart, vl, vd_base, vs1_base_or_scalar, vs2_base);
-                                 });
-    return sat_flag;
-}
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void widening_vv_dispatch(void *const vector_field, uint16_t const vtype,
-                                           uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                           uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
-                                           uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_vv_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                        vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void widening_reduce_dispatch(void *const vector_field, uint16_t const vtype,
-                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                               uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
-                                               uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs1_base_or_scalar = vs1 * (elements_per_register >> 1);
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_reduce_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                            vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void widening_wv_dispatch(void *const vector_field, uint16_t const vtype,
-                                           uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                           uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
-                                           uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_wv_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                        vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void narrowing_wv_dispatch(void *const vector_field, uint16_t const vtype,
-                                            uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs1,
-                                            uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
-                                            uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs1_base_or_scalar = vs1 * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     narrowing_wv_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                         vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType>
-inline constexpr void vi_dispatch(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                  uint8_t const vd, uint8_t const vs2, uint8_t immediate, uint16_t const vstart,
-                                  uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    uint64_t vs1_base_or_scalar = immediate;
-    if constexpr (ImmExtension == ImmExtensionType::SignExtend)
-    {
-        vs1_base_or_scalar = sign_extend_immediate(vs1_base_or_scalar);
-    }
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                vxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs1_base_or_scalar,
-                                                           vs2_base);
-                            });
-}
-
-template <SignType Sign, ImmExtensionType ImmExtension, auto Op, typename OpType>
-inline constexpr void narrowing_wi_dispatch(void *const vector_field, uint16_t const vtype,
-                                            uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                            uint8_t immediate, uint16_t const vstart, uint32_t const vlen,
-                                            uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    uint64_t vs1_base_or_scalar = immediate;
-    if constexpr (ImmExtension == ImmExtensionType::SignExtend)
-    {
-        vs1_base_or_scalar = sign_extend_immediate(vs1_base_or_scalar);
-    }
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     narrowing_wxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                          vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void vx_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                  uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                  uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                  uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    auto const vs1_base_or_scalar = get_scalar<Sign>(scalar_field, sew, xlen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                vxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs1_base_or_scalar,
-                                                           vs2_base);
-                            });
-}
-
-template <auto Op, typename OpType, SignType Sign>
-inline constexpr void vf_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                  uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                  uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t flen,
-                                  uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    auto const vs1_base_or_scalar = get_float_scalar(scalar_field, sew, flen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                vxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs1_base_or_scalar,
-                                                           vs2_base);
-                            });
-}
-
-template <auto Op, typename OpType, SignType Sign>
-inline constexpr void dispatch_iterate_widening_vf(void *const vector_field, void *const scalar_field,
-                                                   uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                                   uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                                                   uint16_t const vstart, uint32_t const vlen, uint16_t flen,
-                                                   uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs2_base = vs2 * elements_per_register;
-
-    auto const vs1_base_or_scalar = get_float_scalar(scalar_field, sew, flen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_vx_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                        vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <auto Op, typename OpType, SignType Sign>
-inline constexpr void dispatch_iterate_widening_wf(void *const vector_field, void *const scalar_field,
-                                                   uint16_t const vtype, uint8_t const instruction_mask_bit,
-                                                   uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
-                                                   uint16_t const vstart, uint32_t const vlen, uint16_t flen,
-                                                   uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    auto const vs1_base_or_scalar = get_float_scalar(scalar_field, sew, flen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_wx_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                        vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void widening_vx_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                           uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                           uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                           uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs2_base = vs2 * elements_per_register;
-
-    auto const vs1_base_or_scalar = get_scalar<Sign>(scalar_field, sew, xlen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_vx_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                        vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void widening_wx_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                           uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                           uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint16_t xlen,
-                                           uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    auto const vs1_base_or_scalar = get_scalar<Sign>(scalar_field, sew, xlen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     widening_wx_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                        vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void narrowing_wx_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
-                                            uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                            uint8_t const rs1, uint16_t const vstart, uint32_t const vlen,
-                                            uint16_t xlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    auto const vs1_base_or_scalar = get_scalar<Sign>(scalar_field, sew, xlen, rs1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<Sign>(sew, masked,
-                                 [&](auto elm_t, auto mask_t)
-                                 {
-                                     using Elm = typename decltype(elm_t)::type;
-                                     constexpr auto Mask = decltype(mask_t)::value;
-                                     narrowing_wxi_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base,
-                                                                          vs1_base_or_scalar, vs2_base);
-                                 });
-}
-
 template <unsigned Sew, unsigned Factor>
 inline constexpr void dispatch_iterate_vext(void *const vector_field, bool const is_masked, uint8_t const vd,
                                             uint8_t const vs2, bool const is_signed, uint16_t const vstart,
@@ -3828,10 +2344,10 @@ inline constexpr void dispatch_iterate_vext(void *const vector_field, bool const
     auto const vd_base = vd * dest_elements_per_register;
     auto const vs2_base = vs2 * src_elements_per_register;
 
-    using SourceTypeSigned = ExtTypes<Sew, SignType::Signed, Factor>::source_type;
-    using DestTypeSigned = ExtTypes<Sew, SignType::Signed, Factor>::dest_type;
-    using SourceTypeUnsigned = ExtTypes<Sew, SignType::Unsigned, Factor>::source_type;
-    using DestTypeUnsigned = ExtTypes<Sew, SignType::Unsigned, Factor>::dest_type;
+    using SourceTypeSigned = int_t<Sew / Factor>;
+    using DestTypeSigned = int_t<Sew>;
+    using SourceTypeUnsigned = uint_t<Sew / Factor>;
+    using DestTypeUnsigned = uint_t<Sew>;
 
     if (is_signed)
     {
@@ -3859,68 +2375,6 @@ inline constexpr void dispatch_iterate_vext(void *const vector_field, bool const
                                                                                    vs2_base);
         }
     }
-}
-
-template <SignType Sign, auto Op, typename OpType>
-inline constexpr void dispatch_iterate_v_unary(void *const vector_field, uint16_t const vtype,
-                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                               uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask<Sign>(sew, masked,
-                            [&](auto elm_t, auto mask_t)
-                            {
-                                using Elm = typename decltype(elm_t)::type;
-                                constexpr auto Mask = decltype(mask_t)::value;
-                                unary_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs2_base);
-                            });
-}
-
-template <auto Op, typename OpType>
-inline constexpr void widening_unary_dispatch(void *const vector_field, uint16_t const vtype,
-                                              uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                              uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * (elements_per_register >> 1);
-    auto const vs2_base = vs2 * elements_per_register;
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<SignType::Unsigned>(sew, masked,
-                                               [&](auto elm_t, auto mask_t)
-                                               {
-                                                   using Elm = typename decltype(elm_t)::type;
-                                                   constexpr auto Mask = decltype(mask_t)::value;
-                                                   widening_unary_iterate<Elm, Mask, Op>(vector_field, vstart, vl,
-                                                                                         vd_base, vs2_base);
-                                               });
-}
-
-template <auto Op, typename OpType>
-inline constexpr void narrowing_unary_dispatch(void *const vector_field, uint16_t const vtype,
-                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
-                                               uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
-{
-    auto const sew = decode_sew(vtype);
-    auto const elements_per_register = vlen / sew;
-    auto const vd_base = vd * elements_per_register;
-    auto const vs2_base = vs2 * (elements_per_register >> 1);
-
-    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
-    dispatch_sew_mask_wide<SignType::Unsigned>(sew, masked,
-                                               [&](auto elm_t, auto mask_t)
-                                               {
-                                                   using Elm = typename decltype(elm_t)::type;
-                                                   constexpr auto Mask = decltype(mask_t)::value;
-                                                   narrowing_unary_iterate<Elm, Mask, Op>(vector_field, vstart, vl,
-                                                                                          vd_base, vs2_base);
-                                               });
 }
 
 int8_t vtype_decode(uint16_t const vtype, uint8_t *ta, uint8_t *ma, uint32_t *sew, uint8_t *z_lmul, uint8_t *n_lmul)
