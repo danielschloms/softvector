@@ -171,19 +171,12 @@ uint8_t vfmerge_vfm(void *const vector_field, void *const float_scalar_field, ui
 uint8_t vfmv_v_f(void *const vector_field, void *const float_scalar_field, uint16_t const vtype, uint8_t const vd,
                  uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const flen)
 {
-    if (!is_fp_sew(decode_sew(vtype)))
+    auto const sew = decode_sew(vtype);
+    if (!is_fp_sew(sew))
     {
         return illegal_instruction;
     }
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto const scalar = get_float_scalar(float_scalar_field, sew, flen, rs1);
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-    auto *const vd_ptr = vector_elements + (vd * (vlen >> 3));
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        std::memcpy(vd_ptr + (i * sew_bytes), &scalar, sew_bytes);
-    }
+    splat<FpSews>(vector_field, vtype, vd, vstart, vlen, vl, get_float_scalar(float_scalar_field, sew, flen, rs1));
     return 0;
 }
 

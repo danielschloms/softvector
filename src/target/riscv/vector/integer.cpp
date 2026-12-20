@@ -289,30 +289,15 @@ uint8_t vmv_vv(void *const vector_field, uint16_t const vtype, uint8_t const vd,
 uint8_t vmv_vi(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const imm,
                uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto const scalar = sign_extend_immediate(imm);
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-    auto *const vd_ptr = vector_elements + (vd * (vlen >> 3));
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        std::memcpy(vd_ptr + (i * sew_bytes), &scalar, sew_bytes);
-    }
+    splat<IntSews>(vector_field, vtype, vd, vstart, vlen, vl, sign_extend_immediate(imm));
     return 0;
 }
 
 uint8_t vmv_vx(void *const vector_field, void *const scalar_field, uint16_t const vtype, uint8_t const vd,
                uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto const scalar = get_scalar<SignType::Signed>(scalar_field, sew, xlen, rs1);
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-    auto *const vd_ptr = vector_elements + (vd * (vlen >> 3));
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        std::memcpy(vd_ptr + (i * sew_bytes), &scalar, sew_bytes);
-    }
+    splat<IntSews>(vector_field, vtype, vd, vstart, vlen, vl,
+                   get_scalar<SignType::Signed>(scalar_field, decode_sew(vtype), xlen, rs1));
     return 0;
 }
 

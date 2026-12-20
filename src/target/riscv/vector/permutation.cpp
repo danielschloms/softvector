@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "softvector.h"
 
@@ -126,22 +127,6 @@ inline void move_elements(VectorInstruction const &instruction, size_t const beg
         // In increasing order, so the slides down are right if vd is vs2
         mask_foreach<uint64_t, 64, true>(instruction.reg<uint64_t const>(0), begin, end,
                                          [&](size_t const i) { vd[i] = vs2[static_cast<ptrdiff_t>(i) + shift]; });
-    }
-}
-
-// The active elements i in [begin, end) of vd get value
-template <MaskType Mask, typename T>
-inline void fill_elements(VectorInstruction const &instruction, size_t const begin, size_t const end, T const value)
-{
-    auto *const vd = instruction.reg<T>(instruction.vd);
-    if constexpr (Mask == MaskType::Unmasked)
-    {
-        std::fill(vd + begin, vd + end, value);
-    }
-    else
-    {
-        mask_foreach<uint64_t, 64, true>(instruction.reg<uint64_t const>(0), begin, end,
-                                         [&](size_t const i) { vd[i] = value; });
     }
 }
 
@@ -301,39 +286,47 @@ uint8_t vfslide1down_vf(void *const vector_field, void *const float_scalar_field
 }
 
 // 16.4. Vector Register Gather Instructions
+// vd[i] = vs2[index(i)] if index(i) < VLMAX, else 0, with Index the element type of vs1 (SEW, or 16 for vrgatherei16)
+template <typename Index>
+inline void gather(VectorInstruction const &instruction, uint8_t const vs1)
+{
+    auto const vlmax = decode_vlmax(instruction.vtype, instruction.vlen);
+    dispatch<SignType::Unsigned, IntSews>(instruction,
+                                          [&]<typename T, MaskType Mask>()
+                                          {
+                                              using I = std::conditional_t<std::is_void_v<Index>, T, Index>;
+                                              auto *const vd = instruction.reg<T>(instruction.vd);
+                                              auto const *const vs2 = instruction.reg<T const>(instruction.vs2);
+                                              auto const *const indices = instruction.reg<I const>(vs1);
+                                              for_each_element<Mask>(instruction, instruction.vstart, instruction.vl,
+                                                                     [&](size_t const i)
+                                                                     {
+                                                                         auto const index = indices[i];
+                                                                         vd[i] = index < vlmax ? vs2[index] : T{ 0 };
+                                                                     });
+                                              return false;
+                                          });
+}
+
+// vd[i] = vs2[index] if index < VLMAX, else 0, for all active i (vd does not overlap vs2)
+inline void gather_scalar(VectorInstruction const &instruction, uint64_t const index)
+{
+    auto const vlmax = decode_vlmax(instruction.vtype, instruction.vlen);
+    dispatch<SignType::Unsigned, IntSews>(
+        instruction,
+        [&]<typename T, MaskType Mask>()
+        {
+            auto const value = index < vlmax ? instruction.reg<T const>(instruction.vs2)[index] : T{ 0 };
+            fill_elements<Mask, T>(instruction, instruction.vstart, instruction.vl, value);
+            return false;
+        });
+}
+
 uint8_t vrgather_vv(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit,
                     uint8_t const vd, uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
                     uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-    auto const vs1_base = vs1 * (vlen >> 3);
-    auto const vs2_base = vs2 * (vlen >> 3);
-    auto const vd_base = vd * (vlen >> 3);
-    auto const vlmax = decode_vlmax(vtype, vlen);
-
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        auto const element_mask_bit = static_cast<bool>((vector_elements[i >> 3] >> (i & 0b111)) & 1);
-        if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-        {
-            uint64_t vs1_index = 0;
-            std::memcpy(&vs1_index, vector_elements + vs1_base + (i * sew_bytes), sew_bytes);
-
-            if (vs1_index < vlmax)
-            {
-                // If index stored in vs1[i] < vlmax: write vs2[vs1[i]] to vd[i]
-                std::memcpy(vector_elements + vd_base + (i * sew_bytes),
-                            vector_elements + vs2_base + (vs1_index * sew_bytes), sew_bytes);
-            }
-            else
-            {
-                // Otherwise write 0 to vd[i]
-                std::memset(vector_elements + vd_base + (i * sew_bytes), 0, sew_bytes);
-            }
-        }
-    }
+    gather<void>(INSTRUCTION(instruction_mask_bit, 0), vs1);
     return 0;
 }
 
@@ -341,38 +334,7 @@ uint8_t vrgatherei16_vv(void *const vector_field, uint16_t const vtype, uint8_t 
                         uint8_t const vd, uint8_t const vs1, uint8_t const vs2, uint16_t const vstart,
                         uint32_t const vlen, uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-    auto const vs1_base = vs1 * (vlen >> 3);
-    auto const vs2_base = vs2 * (vlen >> 3);
-    auto const vd_base = vd * (vlen >> 3);
-    auto const vlmax = decode_vlmax(vtype, vlen);
-
-    constexpr auto vs1_sew = 16;
-    constexpr auto vs1_sew_bytes = vs1_sew >> 3;
-
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        auto const element_mask_bit = static_cast<bool>((vector_elements[i >> 3] >> (i & 0b111)) & 1);
-        if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-        {
-            uint16_t vs1_index = 0;
-            std::memcpy(&vs1_index, vector_elements + vs1_base + (i * vs1_sew_bytes), vs1_sew_bytes);
-
-            if (vs1_index < vlmax)
-            {
-                // If index stored in vs1[i] < vlmax: write vs2[vs1[i]] to vd[i]
-                std::memcpy(vector_elements + vd_base + (i * sew_bytes),
-                            vector_elements + vs2_base + (vs1_index * sew_bytes), sew_bytes);
-            }
-            else
-            {
-                // Otherwise write 0 to vd[i]
-                std::memset(vector_elements + vd_base + (i * sew_bytes), 0, sew_bytes);
-            }
-        }
-    }
+    gather<uint16_t>(INSTRUCTION(instruction_mask_bit, 0), vs1);
     return 0;
 }
 
@@ -380,38 +342,7 @@ uint8_t vrgather_vi(void *const vector_field, uint16_t const vtype, uint8_t cons
                     uint8_t const vd, uint8_t const vs2, uint8_t const imm, uint16_t const vstart, uint32_t const vlen,
                     uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-
-    auto const vs2_base = vs2 * (vlen >> 3);
-    auto const vd_base = vd * (vlen >> 3);
-    auto const vlmax = decode_vlmax(vtype, vlen);
-
-    // Check once in the beginning to not compare every iteration
-    if (imm < vlmax)
-    {
-        for (size_t i = vstart; i < vl; ++i)
-        {
-            auto const element_mask_bit = static_cast<bool>((vector_elements[i >> 3] >> (i & 0b111)) & 1);
-            if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-            {
-                std::memcpy(vector_elements + vd_base + (i * sew_bytes), vector_elements + vs2_base + (imm * sew_bytes),
-                            sew_bytes);
-            }
-        }
-    }
-    else
-    {
-        for (size_t i = vstart; i < vl; ++i)
-        {
-            auto const element_mask_bit = static_cast<bool>((vector_elements[i >> 3] >> (i & 0b111)) & 1);
-            if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-            {
-                std::memset(vector_elements + vd_base + (i * sew_bytes), 0, sew_bytes);
-            }
-        }
-    }
+    gather_scalar(INSTRUCTION(instruction_mask_bit, 0), imm);
     return 0;
 }
 
@@ -419,64 +350,27 @@ uint8_t vrgather_vx(void *const vector_field, void *const scalar_field, uint16_t
                     uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2, uint8_t const rs1,
                     uint16_t const vstart, uint32_t const vlen, uint32_t const vl, uint8_t const xlen)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-
-    auto const vs2_base = vs2 * (vlen >> 3);
-    auto const vd_base = vd * (vlen >> 3);
-    auto const vlmax = decode_vlmax(vtype, vlen);
-    auto const scalar = get_raw_scalar(scalar_field, xlen, rs1);
-
-    // Check once in the beginning to not compare every iteration
-    if (scalar < vlmax)
-    {
-        for (size_t i = vstart; i < vl; ++i)
-        {
-            auto const element_mask_bit = static_cast<bool>((vector_elements[i >> 3] >> (i & 0b111)) & 1);
-            if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-            {
-                std::memcpy(vector_elements + vd_base + (i * sew_bytes),
-                            vector_elements + vs2_base + (scalar * sew_bytes), sew_bytes);
-            }
-        }
-    }
-    else
-    {
-        for (size_t i = vstart; i < vl; ++i)
-        {
-            auto const element_mask_bit = static_cast<bool>((vector_elements[i >> 3] >> (i & 0b111)) & 1);
-            if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-            {
-                std::memset(vector_elements + vd_base + (i * sew_bytes), 0, sew_bytes);
-            }
-        }
-    }
+    gather_scalar(INSTRUCTION(instruction_mask_bit, 0), get_raw_scalar(scalar_field, xlen, rs1));
     return 0;
 }
 
 // 16.5. Vector Compress Instruction
+// The elements of vs2 whose vs1 bit is set, packed into vd from element 0 (always unmasked, vstart is 0)
 uint8_t vcompress_vm(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs1,
                      uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-    auto const vs1_base = vs1 * (vlen >> 3);
-    auto const vs2_base = vs2 * (vlen >> 3);
-    auto const vd_base = vd * (vlen >> 3);
-
-    size_t dest_i = 0;
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        auto const active_element = static_cast<bool>((vector_elements[vs1_base + (i >> 3)] >> (i & 0b111)) & 1);
-        if (active_element)
-        {
-            std::memcpy(vector_elements + vd_base + (dest_i * sew_bytes), vector_elements + vs2_base + (i * sew_bytes),
-                        sew_bytes);
-            dest_i++;
-        }
-    }
+    auto const instruction = INSTRUCTION(1, 0);
+    dispatch_sew<SignType::Unsigned>(IntSews{}, decode_sew(vtype),
+                                     [&]<typename T>()
+                                     {
+                                         auto *const vd_elements = instruction.reg<T>(instruction.vd);
+                                         auto const *const vs2_elements = instruction.reg<T const>(instruction.vs2);
+                                         size_t packed = 0;
+                                         mask_foreach<uint64_t, 64, true>(
+                                             instruction.reg<uint64_t const>(vs1), instruction.vstart, instruction.vl,
+                                             [&](size_t const i) { vd_elements[packed++] = vs2_elements[i]; });
+                                         return false;
+                                     });
     return 0;
 }
 

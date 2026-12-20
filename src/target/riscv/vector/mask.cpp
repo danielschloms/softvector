@@ -241,29 +241,25 @@ uint8_t vmsof_m(void *const vector_field, [[maybe_unused]] uint16_t const vtype,
 // 15.7. does not refer to an instruction
 
 // 15.8. Vector Iota Instruction
+// vd[i] = the number of set bits of vs2 at the active elements below i (vstart is 0)
 uint8_t viota_m(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd,
-                uint8_t const vs2, [[maybe_unused]] uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
+                uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto const vd_base = vd * (vlen >> 3);
-    auto const vs2_base = vs2 * (vlen >> 3);
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-
-    uint64_t accumulator = 0;
-
-    // vstart must be 0
-    for (size_t i = 0; i < vl; ++i)
-    {
-        auto const element_mask_bit = (vector_elements[i >> 3] >> (i & 0b111)) & 1;
-        if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-        {
-            std::memcpy(vector_elements + vd_base + (i * sew_bytes), &accumulator, sew_bytes);
-            auto const vs2_bit = (vector_elements[vs2_base + (i >> 3)] >> (i & 0b111)) & 1;
-            accumulator += vs2_bit;
-        }
-    }
-
+    auto const instruction = INSTRUCTION(instruction_mask_bit, 0);
+    dispatch<SignType::Unsigned, IntSews>(instruction,
+                                          [&]<typename T, MaskType Mask>()
+                                          {
+                                              auto *const vd_elements = instruction.reg<T>(instruction.vd);
+                                              auto const *const vs2_bits = instruction.reg<uint8_t const>(vs2);
+                                              T count = 0;
+                                              for_each_element<Mask>(instruction, 0, instruction.vl,
+                                                                     [&](size_t const i)
+                                                                     {
+                                                                         vd_elements[i] = count;
+                                                                         count += mask_bit(vs2_bits, i);
+                                                                     });
+                                              return false;
+                                          });
     return 0;
 }
 
@@ -271,19 +267,24 @@ uint8_t viota_m(void *const vector_field, uint16_t const vtype, uint8_t const in
 uint8_t vid_v(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd,
               uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
 {
-    auto const sew = decode_sew(vtype);
-    auto const sew_bytes = sew >> 3;
-    auto const vd_base = vd * (vlen >> 3);
-    auto *const vector_elements = static_cast<uint8_t *>(vector_field);
-
-    for (size_t i = vstart; i < vl; ++i)
-    {
-        auto const element_mask_bit = (vector_elements[i >> 3] >> (i & 0b111)) & 1;
-        if (!is_masked_instruction(instruction_mask_bit) || !is_masked_element(element_mask_bit))
-        {
-            std::memcpy(vector_elements + vd_base + (i * sew_bytes), &i, sew_bytes);
-        }
-    }
+    auto const instruction = VectorInstruction{ .vector_field = vector_field,
+                                                .vtype = vtype,
+                                                .instruction_mask_bit = instruction_mask_bit,
+                                                .vd = vd,
+                                                .vs2 = 0,
+                                                .vstart = vstart,
+                                                .vlen = vlen,
+                                                .vl = vl,
+                                                .rounding_mode = 0 };
+    dispatch<SignType::Unsigned, IntSews>(instruction,
+                                          [&]<typename T, MaskType Mask>()
+                                          {
+                                              auto *const vd_elements = instruction.reg<T>(instruction.vd);
+                                              for_each_element<Mask>(instruction, instruction.vstart, instruction.vl,
+                                                                     [&](size_t const i)
+                                                                     { vd_elements[i] = static_cast<T>(i); });
+                                              return false;
+                                          });
     return 0;
 }
 

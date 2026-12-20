@@ -66,6 +66,29 @@ inline auto dispatch(VectorInstruction const &instruction, Body &&body) -> bool
                               });
 }
 
+// vd[i] = value (truncated to SEW) for vstart <= i < vl: the splats vmv.v.x, vmv.v.i and vfmv.v.f, which are unmasked
+template <typename Sews>
+inline void splat(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint32_t const vstart,
+                  uint32_t const vlen, uint32_t const vl, uint64_t const value)
+{
+    VectorInstruction const instruction{ .vector_field = vector_field,
+                                         .vtype = vtype,
+                                         .instruction_mask_bit = 1,
+                                         .vd = vd,
+                                         .vs2 = 0,
+                                         .vstart = vstart,
+                                         .vlen = vlen,
+                                         .vl = vl,
+                                         .rounding_mode = 0 };
+    dispatch_sew<SignType::Unsigned>(Sews{}, decode_sew(vtype),
+                                     [&]<typename T>()
+                                     {
+                                         fill_elements<MaskType::Unmasked, T>(instruction, vstart, vl,
+                                                                              static_cast<T>(value));
+                                         return false;
+                                     });
+}
+
 /* --- Execution of an entry point --- */
 
 enum class Kind

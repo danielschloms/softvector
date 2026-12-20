@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -306,6 +307,32 @@ inline void for_each_active(VectorInstruction const &instruction, OpContext &ctx
             }
             body(i);
         }
+    }
+}
+
+// The elements i in [begin, end) whose v0 bit is set if Mask is Masked, otherwise all of them, in increasing order
+template <MaskType Mask, typename Body>
+inline void for_each_element(VectorInstruction const &instruction, size_t const begin, size_t const end, Body &&body)
+{
+    mask_foreach<uint64_t, 64, Mask == MaskType::Masked>(instruction.reg<uint64_t const>(0), begin, end, body);
+}
+
+// The active elements i in [begin, end) of vd get value
+template <MaskType Mask, typename T>
+inline void fill_elements(VectorInstruction const &instruction, size_t const begin, size_t const end, T const value)
+{
+    if (begin >= end)
+    {
+        return;
+    }
+    auto *const vd = instruction.reg<T>(instruction.vd);
+    if constexpr (Mask == MaskType::Unmasked)
+    {
+        std::fill(vd + begin, vd + end, value);
+    }
+    else
+    {
+        for_each_element<Mask>(instruction, begin, end, [&](size_t const i) { vd[i] = value; });
     }
 }
 
