@@ -160,6 +160,39 @@ inline constexpr auto decode_sew(uint32_t const vtype) -> unsigned
     return 8 << vsew;
 }
 
+// LMUL as the fraction numerator / denominator (vtype[2:0]; the reserved 0b100 decodes to 1 like VTYPE::decode)
+struct Lmul
+{
+    unsigned numerator;
+    unsigned denominator;
+};
+
+inline constexpr auto decode_lmul(uint32_t const vtype) -> Lmul
+{
+    constexpr auto lmul_bitmask = 0b111U;
+    constexpr auto fractional = 0b100U;
+    constexpr auto reserved = 0b100U;
+
+    auto const vlmul = vtype & lmul_bitmask;
+    if (vlmul == reserved)
+    {
+        return { .numerator = 1, .denominator = 1 };
+    }
+    if ((vlmul & fractional) != 0)
+    {
+        // 0b101 = 1/8, 0b110 = 1/4, 0b111 = 1/2
+        return { .numerator = 1, .denominator = 1U << (8 - vlmul) };
+    }
+    return { .numerator = 1U << vlmul, .denominator = 1 };
+}
+
+// VLMAX = LMUL * VLEN / SEW
+inline constexpr auto decode_vlmax(uint32_t const vtype, uint32_t const vlen) -> uint64_t
+{
+    auto const lmul = decode_lmul(vtype);
+    return (static_cast<uint64_t>(lmul.numerator) * vlen) / (lmul.denominator * decode_sew(vtype));
+}
+
 inline constexpr auto is_masked_element(bool const element_mask_bit) -> bool
 {
     return !element_mask_bit;

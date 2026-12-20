@@ -187,8 +187,7 @@ inline void slidedown(VectorInstruction const &instruction, uint64_t const offse
     {
         return;
     }
-    VTYPE::VTYPE const vt(instruction.vtype);
-    uint64_t const vlmax = (vt._z_lmul * instruction.vlen) / (vt._n_lmul * decode_sew(instruction.vtype));
+    auto const vlmax = decode_vlmax(instruction.vtype, instruction.vlen);
     // x[rs1] is an unsigned XLEN bit offset: every offset >= VLMAX gives the same result
     auto const clamped_offset = std::min(offset, vlmax);
     // The first element whose source is past VLMAX
@@ -312,8 +311,7 @@ uint8_t vrgather_vv(void *const vector_field, uint16_t const vtype, uint8_t cons
     auto const vs1_base = vs1 * (vlen >> 3);
     auto const vs2_base = vs2 * (vlen >> 3);
     auto const vd_base = vd * (vlen >> 3);
-    VTYPE::VTYPE const vt(vtype);
-    auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
+    auto const vlmax = decode_vlmax(vtype, vlen);
 
     for (size_t i = vstart; i < vl; ++i)
     {
@@ -349,8 +347,7 @@ uint8_t vrgatherei16_vv(void *const vector_field, uint16_t const vtype, uint8_t 
     auto const vs1_base = vs1 * (vlen >> 3);
     auto const vs2_base = vs2 * (vlen >> 3);
     auto const vd_base = vd * (vlen >> 3);
-    VTYPE::VTYPE const vt(vtype);
-    auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
+    auto const vlmax = decode_vlmax(vtype, vlen);
 
     constexpr auto vs1_sew = 16;
     constexpr auto vs1_sew_bytes = vs1_sew >> 3;
@@ -389,8 +386,7 @@ uint8_t vrgather_vi(void *const vector_field, uint16_t const vtype, uint8_t cons
 
     auto const vs2_base = vs2 * (vlen >> 3);
     auto const vd_base = vd * (vlen >> 3);
-    VTYPE::VTYPE const vt(vtype);
-    auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
+    auto const vlmax = decode_vlmax(vtype, vlen);
 
     // Check once in the beginning to not compare every iteration
     if (imm < vlmax)
@@ -429,8 +425,7 @@ uint8_t vrgather_vx(void *const vector_field, void *const scalar_field, uint16_t
 
     auto const vs2_base = vs2 * (vlen >> 3);
     auto const vd_base = vd * (vlen >> 3);
-    VTYPE::VTYPE const vt(vtype);
-    auto const vlmax = (vt._z_lmul * vlen) / (vt._n_lmul * sew);
+    auto const vlmax = decode_vlmax(vtype, vlen);
     auto const scalar = get_raw_scalar(scalar_field, xlen, rs1);
 
     // Check once in the beginning to not compare every iteration

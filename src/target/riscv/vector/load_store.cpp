@@ -23,7 +23,7 @@
 #include "softvector.h"
 #include "lsu/lsu.hpp"
 
-#include "base/base.hpp"
+#include "common.hpp"
 
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
@@ -33,14 +33,15 @@ namespace
 // Registers per field of an access with the given EEW, or 0 if EMUL is not in [1/8, 8]
 uint8_t emul_field_registers(uint16_t const vtype, uint16_t const eew)
 {
-    VTYPE::VTYPE const vt(vtype);
-    uint64_t const z_emul = eew * vt._z_lmul;
-    uint64_t const n_emul = vt._sew * vt._n_lmul;
+    auto const sew = decode_sew(vtype);
+    auto const lmul = decode_lmul(vtype);
+    uint64_t const z_emul = static_cast<uint64_t>(eew) * lmul.numerator;
+    uint64_t const n_emul = static_cast<uint64_t>(sew) * lmul.denominator;
     if ((n_emul > z_emul * 8) || (z_emul > n_emul * 8))
     {
         return 0;
     }
-    return VLSU::field_registers(eew, vt._sew, vt._z_lmul, vt._n_lmul);
+    return VLSU::field_registers(eew, sew, lmul.numerator, lmul.denominator);
 }
 
 template <VLSU::Direction Dir>
