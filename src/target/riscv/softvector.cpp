@@ -410,6 +410,16 @@ inline constexpr void dispatch_iterate_v_unary(void *const vector_field, uint16_
                                                uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
                                                uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
 
+template <auto Op, typename OpType = decltype(Op)>
+inline constexpr void widening_unary_dispatch(void *const vector_field, uint16_t const vtype,
+                                              uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
+                                              uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
+
+template <auto Op, typename OpType = decltype(Op)>
+inline constexpr void narrowing_unary_dispatch(void *const vector_field, uint16_t const vtype,
+                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
+                                               uint16_t const vstart, uint32_t const vlen, uint32_t const vl);
+
 template <auto Op, typename OpType = decltype(Op), SignType Sign = SignType::Unsigned>
 inline constexpr void vf_dispatch(void *const vector_field, void *const scalar_field, uint16_t const vtype,
                                   uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
@@ -499,6 +509,40 @@ template <typename SourceType, typename DestType, MaskType Masked>
     requires ValidVectorElementType<SourceType> and ValidVectorElementType<DestType>
 inline constexpr void vext_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
                                    unsigned const vd_base, unsigned const vs2_base);
+
+// vfwcvt: SEW wide source elements, 2 * SEW wide destination elements
+template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
+    requires ValidVectorElementType<VectorElementType> and std::is_same_v<OpType, UnaryOpSewData>
+inline constexpr void widening_unary_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
+                                             unsigned const vd_base, unsigned const vs2_base)
+{
+    constexpr auto sew = sizeof(VectorElementType) * 8;
+    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
+    using WideElementType = TypeWidener<VectorElementType>::wide_type;
+    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
+
+    constexpr bool grouped = (Mask == MaskType::Masked);
+    mask_foreach<VectorElementType, sew, grouped>(
+        vector_elements, vstart, vl,
+        [&](size_t i) { wide_elements[vd_base + i] = Op(vector_elements[vs2_base + i], static_cast<SewType>(sew)); });
+}
+
+// vfncvt: 2 * SEW wide source elements, SEW wide destination elements
+template <typename VectorElementType, MaskType Mask, auto Op, typename OpType = decltype(Op)>
+    requires ValidVectorElementType<VectorElementType> and std::is_same_v<OpType, UnaryOpSewData>
+inline constexpr void narrowing_unary_iterate(void *const vector_field, uint16_t const vstart, uint32_t const vl,
+                                              unsigned const vd_base, unsigned const vs2_base)
+{
+    constexpr auto sew = sizeof(VectorElementType) * 8;
+    auto *const vector_elements = static_cast<VectorElementType *>(vector_field);
+    using WideElementType = TypeWidener<VectorElementType>::wide_type;
+    auto *const wide_elements = static_cast<WideElementType *>(vector_field);
+
+    constexpr bool grouped = (Mask == MaskType::Masked);
+    mask_foreach<VectorElementType, sew, grouped>(
+        vector_elements, vstart, vl,
+        [&](size_t i) { vector_elements[vd_base + i] = Op(wide_elements[vs2_base + i], static_cast<SewType>(sew)); });
+}
 
 template <SxfType Sxf, MaskType Mask>
 inline constexpr void sxf_iterate(void *const vector_field, unsigned const vd, unsigned const vs2,
@@ -794,6 +838,36 @@ inline constexpr auto is_widening_fp_sew(unsigned const sew) -> bool
         softfloat_roundingMode = rounding_mode;                                                                        \
         dispatch_iterate_v_unary<SignType::Unsigned, inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2,     \
                                                                vstart, vlen, vl);                                      \
+        return 0;                                                                                                      \
+    }
+
+#define W_F_V_UNARY_OP(name, inner_op)                                                                                 \
+    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
+                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,                     \
+                 uint8_t const rounding_mode)                                                                          \
+    {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
+        softfloat_exceptionFlags = 0;                                                                                  \
+        softfloat_roundingMode = rounding_mode;                                                                        \
+        widening_unary_dispatch<inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, vstart, vlen, vl);       \
+        return 0;                                                                                                      \
+    }
+
+#define N_F_V_UNARY_OP(name, inner_op)                                                                                 \
+    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
+                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl,                     \
+                 uint8_t const rounding_mode)                                                                          \
+    {                                                                                                                  \
+        if (!is_widening_fp_sew(decode_sew(vtype)))                                                                    \
+        {                                                                                                              \
+            return illegal_instruction;                                                                                \
+        }                                                                                                              \
+        softfloat_exceptionFlags = 0;                                                                                  \
+        softfloat_roundingMode = rounding_mode;                                                                        \
+        narrowing_unary_dispatch<inner_op>(vector_field, vtype, instruction_mask_bit, vd, vs2, vstart, vlen, vl);      \
         return 0;                                                                                                      \
     }
 
@@ -1449,28 +1523,28 @@ F_V_UNARY_OP(vfcvt_f_xu_v, convert_f_xu)
 F_V_UNARY_OP(vfcvt_f_x_v, convert_f_x)
 
 // 13.18. Widening Floating-Point/Integer Type-Convert Instructions
-F_V_UNARY_OP(vfwcvt_xu_f_v, convert_widening_xu_f)
-F_V_UNARY_OP(vfwcvt_x_f_v, convert_widening_x_f)
+W_F_V_UNARY_OP(vfwcvt_xu_f_v, convert_widening_xu_f)
+W_F_V_UNARY_OP(vfwcvt_x_f_v, convert_widening_x_f)
 
-F_V_UNARY_OP(vfwcvt_rtz_xu_f_v, convert_widening_rtz_xu_f)
-F_V_UNARY_OP(vfwcvt_rtz_x_f_v, convert_widening_rtz_x_f)
+W_F_V_UNARY_OP(vfwcvt_rtz_xu_f_v, convert_widening_rtz_xu_f)
+W_F_V_UNARY_OP(vfwcvt_rtz_x_f_v, convert_widening_rtz_x_f)
 
-F_V_UNARY_OP(vfwcvt_f_xu_v, convert_widening_f_xu)
-F_V_UNARY_OP(vfwcvt_f_x_v, convert_widening_f_x)
+W_F_V_UNARY_OP(vfwcvt_f_xu_v, convert_widening_f_xu)
+W_F_V_UNARY_OP(vfwcvt_f_x_v, convert_widening_f_x)
 
-F_V_UNARY_OP(vfwcvt_f_f_v, convert_widening_f_f)
+W_F_V_UNARY_OP(vfwcvt_f_f_v, convert_widening_f_f)
 
 // 13.19. Narrowing Floating-Point/Integer Type-Convert Instructions
-F_V_UNARY_OP(vfncvt_xu_f_w, convert_narrowing_xu_f)
-F_V_UNARY_OP(vfncvt_x_f_w, convert_narrowing_x_f)
+N_F_V_UNARY_OP(vfncvt_xu_f_w, convert_narrowing_xu_f)
+N_F_V_UNARY_OP(vfncvt_x_f_w, convert_narrowing_x_f)
 
-F_V_UNARY_OP(vfncvt_rtz_xu_f_w, convert_narrowing_rtz_xu_f)
-F_V_UNARY_OP(vfncvt_rtz_x_f_w, convert_narrowing_rtz_x_f)
+N_F_V_UNARY_OP(vfncvt_rtz_xu_f_w, convert_narrowing_rtz_xu_f)
+N_F_V_UNARY_OP(vfncvt_rtz_x_f_w, convert_narrowing_rtz_x_f)
 
-F_V_UNARY_OP(vfncvt_f_xu_w, convert_narrowing_f_xu)
-F_V_UNARY_OP(vfncvt_f_x_w, convert_narrowing_f_x)
+N_F_V_UNARY_OP(vfncvt_f_xu_w, convert_narrowing_f_xu)
+N_F_V_UNARY_OP(vfncvt_f_x_w, convert_narrowing_f_x)
 
-F_V_UNARY_OP(vfncvt_f_f_w, convert_narrowing_f_f)
+N_F_V_UNARY_OP(vfncvt_f_f_w, convert_narrowing_f_f)
 
 uint8_t vfncvt_rod_f_f_w(void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit,
                          uint8_t const vd, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen,
@@ -1482,8 +1556,8 @@ uint8_t vfncvt_rod_f_f_w(void *const vector_field, uint16_t const vtype, uint8_t
     }
     softfloat_exceptionFlags = 0;
     softfloat_roundingMode = softfloat_round_odd;
-    dispatch_iterate_v_unary<SignType::Unsigned, convert_narrowing_f_f>(vector_field, vtype, instruction_mask_bit, vd,
-                                                                        vs2, vstart, vlen, vl);
+    narrowing_unary_dispatch<convert_narrowing_f_f>(vector_field, vtype, instruction_mask_bit, vd, vs2, vstart, vlen,
+                                                    vl);
     return 0;
 }
 
@@ -1509,8 +1583,8 @@ VFRED_OP(vfredmax_vs, max_float)
 VFRED_OP(vfredmin_vs, min_float)
 
 // 14.4. Vector Widening Floating-Point Reduction Instructions
-W_VFRED_OP(vfwredosum_vs, add_float)
-W_VFRED_OP(vfwredusum_vs, add_float)
+W_VFRED_OP(vfwredosum_vs, wadd_w_float)
+W_VFRED_OP(vfwredusum_vs, wadd_w_float)
 
 // 15. Vector Mask Instructions
 // 15.1. Vector Mask-Register Logical Instructions
@@ -3805,6 +3879,48 @@ inline constexpr void dispatch_iterate_v_unary(void *const vector_field, uint16_
                                 constexpr auto Mask = decltype(mask_t)::value;
                                 unary_iterate<Elm, Mask, Op>(vector_field, vstart, vl, vd_base, vs2_base);
                             });
+}
+
+template <auto Op, typename OpType>
+inline constexpr void widening_unary_dispatch(void *const vector_field, uint16_t const vtype,
+                                              uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
+                                              uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
+{
+    auto const sew = decode_sew(vtype);
+    auto const elements_per_register = vlen / sew;
+    auto const vd_base = vd * (elements_per_register >> 1);
+    auto const vs2_base = vs2 * elements_per_register;
+
+    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
+    dispatch_sew_mask_wide<SignType::Unsigned>(sew, masked,
+                                               [&](auto elm_t, auto mask_t)
+                                               {
+                                                   using Elm = typename decltype(elm_t)::type;
+                                                   constexpr auto Mask = decltype(mask_t)::value;
+                                                   widening_unary_iterate<Elm, Mask, Op>(vector_field, vstart, vl,
+                                                                                         vd_base, vs2_base);
+                                               });
+}
+
+template <auto Op, typename OpType>
+inline constexpr void narrowing_unary_dispatch(void *const vector_field, uint16_t const vtype,
+                                               uint8_t const instruction_mask_bit, uint8_t const vd, uint8_t const vs2,
+                                               uint16_t const vstart, uint32_t const vlen, uint32_t const vl)
+{
+    auto const sew = decode_sew(vtype);
+    auto const elements_per_register = vlen / sew;
+    auto const vd_base = vd * elements_per_register;
+    auto const vs2_base = vs2 * (elements_per_register >> 1);
+
+    bool const masked = is_masked_instruction(static_cast<bool>(instruction_mask_bit));
+    dispatch_sew_mask_wide<SignType::Unsigned>(sew, masked,
+                                               [&](auto elm_t, auto mask_t)
+                                               {
+                                                   using Elm = typename decltype(elm_t)::type;
+                                                   constexpr auto Mask = decltype(mask_t)::value;
+                                                   narrowing_unary_iterate<Elm, Mask, Op>(vector_field, vstart, vl,
+                                                                                          vd_base, vs2_base);
+                                               });
 }
 
 int8_t vtype_decode(uint16_t const vtype, uint8_t *ta, uint8_t *ma, uint32_t *sew, uint8_t *z_lmul, uint8_t *n_lmul)

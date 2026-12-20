@@ -1524,11 +1524,11 @@ inline constexpr uint64_t convert_f_x(uint64_t const lhs, SewType const sew)
     switch (to_underlying(sew))
     {
     case 16:
-        return i32_to_f16(lhs).v;
+        return i32_to_f16(static_cast<int16_t>(lhs)).v;
     case 32:
-        return i32_to_f32(lhs).v;
+        return i32_to_f32(static_cast<int32_t>(lhs)).v;
     case 64:
-        return i64_to_f64(lhs).v;
+        return i64_to_f64(static_cast<int64_t>(lhs)).v;
     default:
         break;
     }
@@ -1614,9 +1614,9 @@ inline constexpr uint64_t convert_widening_f_x(uint64_t const lhs, SewType const
     switch (to_underlying(sew))
     {
     case 16:
-        return i32_to_f32(lhs).v;
+        return i32_to_f32(static_cast<int16_t>(lhs)).v;
     case 32:
-        return i32_to_f64(lhs).v;
+        return i32_to_f64(static_cast<int32_t>(lhs)).v;
     default:
         break;
     }
