@@ -29,53 +29,53 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
 // 12. Vector Fixed-Point Arithmetic Instructions
-VV_OP(vsaddu_vv, saddu, SignType::Unsigned)
-VI_OP(vsaddu_vi, saddu, SignType::Unsigned, ImmExtensionType::SignExtend)
-VX_OP(vsaddu_vx, saddu, SignType::Unsigned)
+VV_OP(vsaddu_vv, Single, saddu, Unsigned)
+VI_OP(vsaddu_vi, Single, saddu, Unsigned, SignExtend)
+VX_OP(vsaddu_vx, Single, saddu, Unsigned)
 
-VV_OP(vsadd_vv, sadd, SignType::Signed)
-VI_OP(vsadd_vi, sadd, SignType::Signed, ImmExtensionType::SignExtend)
-VX_OP(vsadd_vx, sadd, SignType::Signed)
+VV_OP(vsadd_vv, Single, sadd, Signed)
+VI_OP(vsadd_vi, Single, sadd, Signed, SignExtend)
+VX_OP(vsadd_vx, Single, sadd, Signed)
 
-VV_OP(vssubu_vv, ssubu, SignType::Unsigned)
-VX_OP(vssubu_vx, ssubu, SignType::Unsigned)
+VV_OP(vssubu_vv, Single, ssubu, Unsigned)
+VX_OP(vssubu_vx, Single, ssubu, Unsigned)
 
-VV_OP(vssub_vv, ssub, SignType::Signed)
-VX_OP(vssub_vx, ssub, SignType::Signed)
+VV_OP(vssub_vv, Single, ssub, Signed)
+VX_OP(vssub_vx, Single, ssub, Signed)
 
 // 12.2. Vector Single-Width Averaging Add and Subtract
-ROUND_VV_OP(vaaddu_vv, aaddu, SignType::Unsigned)
-ROUND_VX_OP(vaaddu_vx, aaddu, SignType::Unsigned)
+VV_RM_OP(vaaddu_vv, Single, aaddu, Unsigned)
+VX_RM_OP(vaaddu_vx, Single, aaddu, Unsigned)
 
-ROUND_VV_OP(vaadd_vv, aadd, SignType::Signed)
-ROUND_VX_OP(vaadd_vx, aadd, SignType::Signed)
+VV_RM_OP(vaadd_vv, Single, aadd, Signed)
+VX_RM_OP(vaadd_vx, Single, aadd, Signed)
 
-ROUND_VV_OP(vasubu_vv, asubu, SignType::Unsigned)
-ROUND_VX_OP(vasubu_vx, asubu, SignType::Unsigned)
+VV_RM_OP(vasubu_vv, Single, asubu, Unsigned)
+VX_RM_OP(vasubu_vx, Single, asubu, Unsigned)
 
-ROUND_VV_OP(vasub_vv, asub, SignType::Signed)
-ROUND_VX_OP(vasub_vx, asub, SignType::Signed)
+VV_RM_OP(vasub_vv, Single, asub, Signed)
+VX_RM_OP(vasub_vx, Single, asub, Signed)
 
 // 12.3. Vector Single-Width Fractional Multiply with Rounding and Saturation
-ROUND_VV_OP(vsmul_vv, smul, SignType::Signed)
-ROUND_VX_OP(vsmul_vx, smul, SignType::Signed)
+VV_RM_OP(vsmul_vv, Single, smul, Signed)
+VX_RM_OP(vsmul_vx, Single, smul, Signed)
 
 // 12.4. Vector Single-Width Scaling Shift Instructions
-ROUND_VV_OP(vssrl_vv, ssrl, SignType::Unsigned)
-ROUND_VX_OP(vssrl_vx, ssrl, SignType::Unsigned)
-ROUND_VI_OP(vssrl_vi, ssrl, SignType::Unsigned, ImmExtensionType::ZeroExtend)
+VV_RM_OP(vssrl_vv, Single, ssrl, Unsigned)
+VX_RM_OP(vssrl_vx, Single, ssrl, Unsigned)
+VI_RM_OP(vssrl_vi, Single, ssrl, Unsigned, ZeroExtend)
 
-ROUND_VV_OP(vssra_vv, ssra, SignType::Signed)
-ROUND_VX_OP(vssra_vx, ssra, SignType::Signed)
-ROUND_VI_OP(vssra_vi, ssra, SignType::Signed, ImmExtensionType::ZeroExtend)
+VV_RM_OP(vssra_vv, Single, ssra, Signed)
+VX_RM_OP(vssra_vx, Single, ssra, Signed)
+VI_RM_OP(vssra_vi, Single, ssra, Signed, ZeroExtend)
 
 // 12.5. Vector Narrowing Fixed-Point Clip Instructions
-ROUND_N_WV_OP(vnclipu_wv, clipu, SignType::Unsigned)
-ROUND_N_WX_OP(vnclipu_wx, clipu, SignType::Unsigned)
-ROUND_N_WI_OP(vnclipu_wi, clipu, SignType::Unsigned, ImmExtensionType::ZeroExtend)
+VV_RM_OP(vnclipu_wv, Narrowing, clipu, Unsigned)
+VX_RM_OP(vnclipu_wx, Narrowing, clipu, Unsigned)
+VI_RM_OP(vnclipu_wi, Narrowing, clipu, Unsigned, ZeroExtend)
 
-ROUND_N_WV_OP(vnclip_wv, clip, SignType::Signed)
-ROUND_N_WX_OP(vnclip_wx, clip, SignType::Signed)
-ROUND_N_WI_OP(vnclip_wi, clip, SignType::Signed, ImmExtensionType::ZeroExtend)
+VV_RM_OP(vnclip_wv, Narrowing, clip, Signed)
+VX_RM_OP(vnclip_wx, Narrowing, clip, Signed)
+VI_RM_OP(vnclip_wi, Narrowing, clip, Signed, ZeroExtend)
 
 // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)

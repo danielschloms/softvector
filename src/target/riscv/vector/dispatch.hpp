@@ -31,76 +31,115 @@
 
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
-/* --- Dispatchers: from the runtime SEW and mask bit to the iterator instance --- */
+/* --- Dispatch: from the runtime SEW and mask bit to the instance of an iterator --- */
 
-// Calls body(std::type_identity<T>{}) with the element type T of `sew`; nothing for a SEW not in the list
+// Calls body.template operator()<T>() with the element type T of `sew`; nothing for a SEW not in the list
 template <SignType Sign, unsigned... Bits, typename Body>
 inline auto dispatch_sew(SewList<Bits...> /*sews*/, unsigned const sew, Body &&body) -> bool
 {
     bool result = false;
-    static_cast<void>(((sew == Bits && (result = body(std::type_identity<element_t<Bits, Sign>>{}), true)) || ...));
+    static_cast<void>(((sew == Bits && (result = body.template operator()<element_t<Bits, Sign>>(), true)) || ...));
     return result;
 }
+
+// Calls body.template operator()<Mask>() with the mask mode of the instruction. With V0IsData, vm = 0 makes v0 data
+// (the carry or borrow in, or the merge selector) instead of the mask.
+template <bool V0IsData, typename Body>
+inline auto dispatch_mask(uint8_t const instruction_mask_bit, Body &&body) -> bool
+{
+    if (!is_masked_instruction(static_cast<bool>(instruction_mask_bit)))
+    {
+        return body.template operator()<MaskType::Unmasked>();
+    }
+    return body.template operator()<V0IsData ? MaskType::Carry : MaskType::Masked>();
+}
+
+// Calls body.template operator()<T, Mask>() with the element type and the mask mode of the instruction
+template <SignType Sign, typename Sews, bool V0IsData = false, typename Body>
+inline auto dispatch(VectorInstruction const &instruction, Body &&body) -> bool
+{
+    return dispatch_sew<Sign>(Sews{}, decode_sew(instruction.vtype),
+                              [&]<typename T>()
+                              {
+                                  return dispatch_mask<V0IsData>(instruction.instruction_mask_bit, [&]<MaskType Mask>()
+                                                                 { return body.template operator()<T, Mask>(); });
+                              });
+}
+
+/* --- Execution of an entry point --- */
+
+enum class Kind
+{
+    Integer,                // elementwise
+    FloatingPoint,          // elementwise, illegal for a SEW without a floating-point format
+    Reduction,              // integer reduction
+    FloatingPointReduction, //
+    MaskLogical,            // on mask bits, for no SEW in particular
+};
 
 template <auto Op, auto... Ops>
 inline constexpr bool is_one_of =
     (std::is_same_v<std::remove_cvref_t<decltype(Op)>, std::remove_cvref_t<decltype(Ops)>> || ...);
 
-// vm = 0 makes these use v0 as data (carry or borrow in, merge selector) instead of as the mask
+// vm = 0 makes these use v0 as data instead of as the mask
 template <auto Op>
 inline constexpr bool reads_v0_as_data = is_one_of<Op, adc_int, sbc_int, merge, madc, msbc>;
 
-template <auto Op, typename Body>
-inline auto dispatch_mask(uint8_t const instruction_mask_bit, Body &&body) -> bool
+// Floating-point instructions are illegal for a SEW without a floating-point format (of 2 * SEW for the widening and
+// narrowing ones). They clear the exception flags and use the rounding mode of the instruction.
+template <Widths W>
+inline auto begin_fp(VectorInstruction const &instruction) -> bool
 {
-    if (!is_masked_instruction(static_cast<bool>(instruction_mask_bit)))
+    auto const sew = decode_sew(instruction.vtype);
+    if (W == Widths::Single ? !is_fp_sew(sew) : !is_widening_fp_sew(sew))
     {
-        return body(std::integral_constant<MaskType, MaskType::Unmasked>{});
+        return false;
     }
-    if constexpr (reads_v0_as_data<Op>)
+    softfloat_exceptionFlags = 0;
+    softfloat_roundingMode = instruction.rounding_mode;
+    return true;
+}
+
+// Runs Op for the instruction. Returns vxsat (whether an element saturated, so 0 except for some fixed-point
+// instructions), or illegal_instruction.
+template <Kind K, Widths W, SignType Sign, auto Op, typename Source>
+inline auto execute(VectorInstruction const &instruction, Source const source) -> uint8_t
+{
+    if constexpr (K == Kind::MaskLogical)
     {
-        return body(std::integral_constant<MaskType, MaskType::Carry>{});
+        return static_cast<uint8_t>(dispatch_mask<false>(instruction.instruction_mask_bit, [&]<MaskType Mask>()
+                                                         { return mask_logical<Mask, Op>(instruction, source); }));
     }
     else
     {
-        return body(std::integral_constant<MaskType, MaskType::Masked>{});
+        constexpr bool floating_point = K == Kind::FloatingPoint || K == Kind::FloatingPointReduction;
+        if constexpr (floating_point)
+        {
+            if (!begin_fp<W>(instruction))
+            {
+                return illegal_instruction;
+            }
+        }
+        using Sews = std::conditional_t<floating_point, FpSewsFor<W>, IntSewsFor<W>>;
+        return static_cast<uint8_t>(dispatch<Sign, Sews, reads_v0_as_data<Op>>(
+            instruction,
+            [&]<typename T, MaskType Mask>()
+            {
+                if constexpr (K == Kind::Reduction || K == Kind::FloatingPointReduction)
+                {
+                    return reduce<W, Mask, Op, T>(instruction, source);
+                }
+                else
+                {
+                    return elementwise<W, Mask, Op, T>(instruction, source);
+                }
+            }));
     }
 }
 
-template <Widths W, SignType Sign, typename Sews, auto Op, typename Source>
-inline auto elementwise_dispatch(VectorInstruction const &instruction, Source const source) -> bool
-{
-    return dispatch_sew<Sign>(Sews{}, decode_sew(instruction.vtype),
-                              [&]<typename T>(std::type_identity<T>)
-                              {
-                                  return dispatch_mask<Op>(
-                                      instruction.instruction_mask_bit,
-                                      [&]<MaskType Mask>(std::integral_constant<MaskType, Mask>)
-                                      { return elementwise<W, Mask, Op, T>(instruction, source); });
-                              });
-}
+/* --- Entry-point macros --- */
 
-template <Widths W, SignType Sign, typename Sews, auto Op>
-inline auto reduce_dispatch(VectorInstruction const &instruction, uint8_t const vs1) -> bool
-{
-    return dispatch_sew<Sign>(Sews{}, decode_sew(instruction.vtype),
-                              [&]<typename T>(std::type_identity<T>)
-                              {
-                                  return dispatch_mask<Op>(instruction.instruction_mask_bit,
-                                                           [&]<MaskType Mask>(std::integral_constant<MaskType, Mask>)
-                                                           { return reduce<W, Mask, Op, T>(instruction, vs1); });
-                              });
-}
-
-template <auto Op>
-inline auto mask_logical_dispatch(VectorInstruction const &instruction, uint8_t const vs1) -> bool
-{
-    return dispatch_mask<Op>(instruction.instruction_mask_bit,
-                             [&]<MaskType Mask>(std::integral_constant<MaskType, Mask>)
-                             { return mask_logical<Mask, Op>(instruction, vs1); });
-}
-
-// The parameters of the entry points, by the kind of the second source operand
+// The parameter lists of the entry points (see softvector.h), by their operands
 #define VV_PARAMS                                                                                         \
     void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
         uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl
@@ -119,150 +158,88 @@ inline auto mask_logical_dispatch(VectorInstruction const &instruction, uint8_t 
     void *const vector_field, uint16_t const vtype, uint8_t const instruction_mask_bit, uint8_t const vd, \
         uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl
 
-#define INSTRUCTION(mask_bit, rounding_mode)                                                                    \
+// The VectorInstruction of an entry point, from its parameters
+#define INSTRUCTION(mask_bit, rounding)                                                                         \
     VectorInstruction                                                                                           \
     {                                                                                                           \
         .vector_field = vector_field, .vtype = vtype, .instruction_mask_bit = (mask_bit), .vd = vd, .vs2 = vs2, \
-        .vstart = vstart, .vlen = vlen, .vl = vl, .vxrm = static_cast<FPRoundingMode>(rounding_mode)            \
+        .vstart = vstart, .vlen = vlen, .vl = vl, .rounding_mode = (rounding)                                   \
     }
 
-// Integer instructions return vxsat: whether an element saturated (never for most of them)
-#define INT_OP(name, params, widths, op, sign, source)                       \
-    uint8_t name(params)                                                     \
-    {                                                                        \
-        return elementwise_dispatch<widths, sign, IntSewsFor<widths>, op>(   \
-            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), source); \
+// The second source operand
+#define VS1      \
+    VectorSource \
+    {            \
+        vs1      \
     }
-#define ROUNDING_INT_OP(name, params, widths, op, sign, source)            \
-    uint8_t name(params, uint8_t const rounding_mode)                      \
-    {                                                                      \
-        return elementwise_dispatch<widths, sign, IntSewsFor<widths>, op>( \
-            INSTRUCTION(instruction_mask_bit, rounding_mode), source);     \
+#define X_RS1                           \
+    ScalarSource                        \
+    {                                   \
+        read_x(scalar_field, xlen, rs1) \
     }
-
-#define VV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::Single, op, sign, VectorSource{ vs1 })
-#define W_VV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::Widening, op, sign, VectorSource{ vs1 })
-#define W_WV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::WideVs2, op, sign, VectorSource{ vs1 })
-#define N_WV_OP(name, op, sign) INT_OP(name, VV_PARAMS, Widths::Narrowing, op, sign, VectorSource{ vs1 })
-#define VX_OP(name, op, sign) \
-    INT_OP(name, VX_PARAMS, Widths::Single, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
-#define W_VX_OP(name, op, sign) \
-    INT_OP(name, VX_PARAMS, Widths::Widening, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
-#define W_WX_OP(name, op, sign) \
-    INT_OP(name, VX_PARAMS, Widths::WideVs2, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
-#define N_WX_OP(name, op, sign) \
-    INT_OP(name, VX_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
-#define VI_OP(name, op, sign, extension) \
-    INT_OP(name, VI_PARAMS, Widths::Single, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
-#define N_WI_OP(name, op, sign, extension) \
-    INT_OP(name, VI_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
-
-// Fixed-point instructions with the rounding mode vxrm
-#define ROUND_VV_OP(name, op, sign) ROUNDING_INT_OP(name, VV_PARAMS, Widths::Single, op, sign, VectorSource{ vs1 })
-#define ROUND_VX_OP(name, op, sign) \
-    ROUNDING_INT_OP(name, VX_PARAMS, Widths::Single, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
-#define ROUND_VI_OP(name, op, sign, extension) \
-    ROUNDING_INT_OP(name, VI_PARAMS, Widths::Single, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
-#define ROUND_N_WV_OP(name, op, sign) ROUNDING_INT_OP(name, VV_PARAMS, Widths::Narrowing, op, sign, VectorSource{ vs1 })
-#define ROUND_N_WX_OP(name, op, sign) \
-    ROUNDING_INT_OP(name, VX_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ read_x(scalar_field, xlen, rs1) })
-#define ROUND_N_WI_OP(name, op, sign, extension) \
-    ROUNDING_INT_OP(name, VI_PARAMS, Widths::Narrowing, op, sign, ScalarSource{ extend_immediate<extension>(imm) })
-
-// vadc, vsbc and vmerge, which have no vm bit: v0 is always the carry, borrow or selector
-#define VV_OP_MASKED_ONLY(name, op, sign)                                                                   \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs1,       \
-                 uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)          \
-    {                                                                                                       \
-        return elementwise_dispatch<Widths::Single, sign, IntSews, op>(INSTRUCTION(0, FPRoundingMode::rnu), \
-                                                                       VectorSource{ vs1 });                \
+#define IMM(extension)                                     \
+    ScalarSource                                           \
+    {                                                      \
+        extend_immediate<ImmExtensionType::extension>(imm) \
     }
-#define VX_OP_MASKED_ONLY(name, op, sign)                                                                             \
-    uint8_t name(void *const vector_field, void *const scalar_field, uint16_t const vtype, uint8_t const vd,          \
-                 uint8_t const vs2, uint8_t const rs1, uint16_t const vstart, uint32_t const vlen, uint32_t const vl, \
-                 uint8_t const xlen)                                                                                  \
-    {                                                                                                                 \
-        return elementwise_dispatch<Widths::Single, sign, IntSews, op>(                                               \
-            INSTRUCTION(0, FPRoundingMode::rnu), ScalarSource{ read_x(scalar_field, xlen, rs1) });                    \
-    }
-#define VI_OP_MASKED_ONLY(name, op, sign, extension)                                                  \
-    uint8_t name(void *const vector_field, uint16_t const vtype, uint8_t const vd, uint8_t const vs2, \
-                 uint8_t const imm, uint16_t const vstart, uint32_t const vlen, uint32_t const vl)    \
-    {                                                                                                 \
-        return elementwise_dispatch<Widths::Single, sign, IntSews, op>(                               \
-            INSTRUCTION(0, FPRoundingMode::rnu), ScalarSource{ extend_immediate<extension>(imm) });   \
-    }
-
-#define VRED_OP_WIDTHS(name, widths, op, sign)                            \
-    uint8_t name(VV_PARAMS)                                               \
-    {                                                                     \
-        return reduce_dispatch<widths, sign, IntSewsFor<widths>, op>(     \
-            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), vs1); \
-    }
-#define VRED_OP(name, op, sign) VRED_OP_WIDTHS(name, Widths::Single, op, sign)
-#define W_VRED_OP(name, op, sign) VRED_OP_WIDTHS(name, Widths::Widening, op, sign)
-
-#define MM_OP(name, op)                                                                                \
-    uint8_t name(VV_PARAMS)                                                                            \
-    {                                                                                                  \
-        return mask_logical_dispatch<op>(INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), vs1); \
-    }
-
-// Floating-point instructions: illegal for a SEW without a floating-point format (of 2 * SEW for the widening and
-// narrowing ones). They clear the exception flags and use the rounding mode given.
-template <Widths W>
-inline auto begin_fp(uint16_t const vtype, uint8_t const rounding_mode) -> bool
-{
-    auto const sew = decode_sew(vtype);
-    if (W == Widths::Single ? !is_fp_sew(sew) : !is_widening_fp_sew(sew))
-    {
-        return false;
-    }
-    softfloat_exceptionFlags = 0;
-    softfloat_roundingMode = rounding_mode;
-    return true;
-}
-
-#define FP_OP(name, params, widths, op, source)                                  \
-    uint8_t name(params, uint8_t const rounding_mode)                            \
-    {                                                                            \
-        if (!begin_fp<widths>(vtype, rounding_mode))                             \
-        {                                                                        \
-            return illegal_instruction;                                          \
-        }                                                                        \
-        elementwise_dispatch<widths, SignType::Unsigned, FpSewsFor<widths>, op>( \
-            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), source);     \
-        return 0;                                                                \
-    }
-
-#define FP_SCALAR                                                          \
+#define F_RS1                                                              \
     ScalarSource                                                           \
     {                                                                      \
         get_float_scalar(float_scalar_field, decode_sew(vtype), flen, rs1) \
     }
 
-#define F_VV_OP(name, op) FP_OP(name, VV_PARAMS, Widths::Single, op, VectorSource{ vs1 })
-#define W_F_VV_OP(name, op) FP_OP(name, VV_PARAMS, Widths::Widening, op, VectorSource{ vs1 })
-#define W_F_WV_OP(name, op) FP_OP(name, VV_PARAMS, Widths::WideVs2, op, VectorSource{ vs1 })
-#define F_VF_OP(name, op) FP_OP(name, VF_PARAMS, Widths::Single, op, FP_SCALAR)
-#define W_F_VF_OP(name, op) FP_OP(name, VF_PARAMS, Widths::Widening, op, FP_SCALAR)
-#define W_F_WF_OP(name, op) FP_OP(name, VF_PARAMS, Widths::WideVs2, op, FP_SCALAR)
-#define F_V_UNARY_OP(name, op) FP_OP(name, V_PARAMS, Widths::Single, op, NoSource{})
-#define W_F_V_UNARY_OP(name, op) FP_OP(name, V_PARAMS, Widths::Widening, op, NoSource{})
-#define N_F_V_UNARY_OP(name, op) FP_OP(name, V_PARAMS, Widths::Narrowing, op, NoSource{})
-
-#define VFRED_OP_WIDTHS(name, widths, op)                                   \
-    uint8_t name(VV_PARAMS, uint8_t const rounding_mode)                    \
-    {                                                                       \
-        if (!begin_fp<widths>(vtype, rounding_mode))                        \
-        {                                                                   \
-            return illegal_instruction;                                     \
-        }                                                                   \
-        reduce_dispatch<widths, SignType::Unsigned, FpSewsFor<widths>, op>( \
-            INSTRUCTION(instruction_mask_bit, FPRoundingMode::rnu), vs1);   \
-        return 0;                                                           \
+// An entry point with the parameters `...`, which executes `op`
+#define ENTRY(name, kind, widths, op, sign, mask_bit, rounding, source, ...)                                     \
+    uint8_t name(__VA_ARGS__)                                                                                    \
+    {                                                                                                            \
+        return execute<Kind::kind, Widths::widths, SignType::sign, op>(INSTRUCTION(mask_bit, rounding), source); \
     }
-#define VFRED_OP(name, op) VFRED_OP_WIDTHS(name, Widths::Single, op)
-#define W_VFRED_OP(name, op) VFRED_OP_WIDTHS(name, Widths::Widening, op)
+
+// Integer instructions: (name, widths, op, sign[, immediate extension]). The _RM forms (fixed point) take vxrm.
+#define VV_OP(name, widths, op, sign) ENTRY(name, Integer, widths, op, sign, instruction_mask_bit, 0, VS1, VV_PARAMS)
+#define VX_OP(name, widths, op, sign) ENTRY(name, Integer, widths, op, sign, instruction_mask_bit, 0, X_RS1, VX_PARAMS)
+#define VI_OP(name, widths, op, sign, extension) \
+    ENTRY(name, Integer, widths, op, sign, instruction_mask_bit, 0, IMM(extension), VI_PARAMS)
+#define VV_RM_OP(name, widths, op, sign)                                                        \
+    ENTRY(name, Integer, widths, op, sign, instruction_mask_bit, rounding_mode, VS1, VV_PARAMS, \
+          uint8_t const rounding_mode)
+#define VX_RM_OP(name, widths, op, sign)                                                          \
+    ENTRY(name, Integer, widths, op, sign, instruction_mask_bit, rounding_mode, X_RS1, VX_PARAMS, \
+          uint8_t const rounding_mode)
+#define VI_RM_OP(name, widths, op, sign, extension)                                                        \
+    ENTRY(name, Integer, widths, op, sign, instruction_mask_bit, rounding_mode, IMM(extension), VI_PARAMS, \
+          uint8_t const rounding_mode)
+
+// vadc, vsbc and vmerge have no vm parameter: v0 is always the carry, borrow or selector
+#define VVM_OP(name, op, sign)                                                                                \
+    ENTRY(name, Integer, Single, op, sign, 0, 0, VS1, void *const vector_field, uint16_t const vtype,         \
+          uint8_t const vd, uint8_t const vs1, uint8_t const vs2, uint16_t const vstart, uint32_t const vlen, \
+          uint32_t const vl)
+#define VXM_OP(name, op, sign)                                                                                 \
+    ENTRY(name, Integer, Single, op, sign, 0, 0, X_RS1, void *const vector_field, void *const scalar_field,    \
+          uint16_t const vtype, uint8_t const vd, uint8_t const vs2, uint8_t const rs1, uint16_t const vstart, \
+          uint32_t const vlen, uint32_t const vl, uint8_t const xlen)
+#define VIM_OP(name, op, sign, extension)                                                                        \
+    ENTRY(name, Integer, Single, op, sign, 0, 0, IMM(extension), void *const vector_field, uint16_t const vtype, \
+          uint8_t const vd, uint8_t const vs2, uint8_t const imm, uint16_t const vstart, uint32_t const vlen,    \
+          uint32_t const vl)
+
+#define VRED_OP(name, widths, op, sign) \
+    ENTRY(name, Reduction, widths, op, sign, instruction_mask_bit, 0, VS1, VV_PARAMS)
+#define MM_OP(name, op) ENTRY(name, MaskLogical, Single, op, Unsigned, instruction_mask_bit, 0, VS1, VV_PARAMS)
+
+// Floating-point instructions: (name, widths, op). They take frm.
+#define F_VV_OP(name, widths, op)                                                                         \
+    ENTRY(name, FloatingPoint, widths, op, Unsigned, instruction_mask_bit, rounding_mode, VS1, VV_PARAMS, \
+          uint8_t const rounding_mode)
+#define F_VF_OP(name, widths, op)                                                                           \
+    ENTRY(name, FloatingPoint, widths, op, Unsigned, instruction_mask_bit, rounding_mode, F_RS1, VF_PARAMS, \
+          uint8_t const rounding_mode)
+#define F_V_OP(name, widths, op)                                                                                \
+    ENTRY(name, FloatingPoint, widths, op, Unsigned, instruction_mask_bit, rounding_mode, NoSource{}, V_PARAMS, \
+          uint8_t const rounding_mode)
+#define F_VRED_OP(name, widths, op)                                                                                \
+    ENTRY(name, FloatingPointReduction, widths, op, Unsigned, instruction_mask_bit, rounding_mode, VS1, VV_PARAMS, \
+          uint8_t const rounding_mode)
 
 // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)

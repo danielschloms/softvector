@@ -79,10 +79,10 @@ struct VectorInstruction
     uint8_t instruction_mask_bit;
     uint8_t vd;
     uint8_t vs2;
-    uint16_t vstart;
+    uint32_t vstart;
     uint32_t vlen;
     uint32_t vl;
-    FPRoundingMode vxrm;
+    uint8_t rounding_mode; // vxrm for the fixed-point instructions, frm for the floating-point ones
 
     // The elements of vector register `index` (of its register group), as T
     template <typename T>
@@ -322,7 +322,7 @@ inline auto elementwise(VectorInstruction const &instruction, Source const sourc
     MaskWriter vd_mask{ instruction.reg<uint8_t>(instruction.vd) };
     auto const *const vs2 = instruction.reg<typename L::Vs2>(instruction.vs2);
     auto const src1 = operand<typename L::Src1>(instruction, source);
-    OpContext ctx{ .vxrm = instruction.vxrm };
+    OpContext ctx{ .vxrm = static_cast<FPRoundingMode>(instruction.rounding_mode) };
 
     for_each_active<Mask>(instruction, ctx,
                           [&](size_t const i)
@@ -359,7 +359,7 @@ inline auto elementwise(VectorInstruction const &instruction, Source const sourc
 
 // vd[0] = Op(...Op(Op(vs1[0], vs2[0]), vs2[1])...), with a 2 * SEW wide accumulator for the widening reductions
 template <Widths W, MaskType Mask, auto Op, typename T>
-inline auto reduce(VectorInstruction const &instruction, uint8_t const vs1) -> bool
+inline auto reduce(VectorInstruction const &instruction, VectorSource const vs1) -> bool
 {
     using Accumulator = typename Layout<W, T>::Vd;
     if (instruction.vl == 0)
@@ -368,7 +368,7 @@ inline auto reduce(VectorInstruction const &instruction, uint8_t const vs1) -> b
     }
     auto const *const vs2 = instruction.reg<T>(instruction.vs2);
     OpContext ctx{};
-    auto accumulator = instruction.reg<Accumulator>(vs1)[0];
+    auto accumulator = instruction.reg<Accumulator>(vs1.vs1)[0];
     for_each_active<Mask>(instruction, ctx, [&](size_t const i) { accumulator = Op(accumulator, vs2[i], ctx); });
     instruction.reg<Accumulator>(instruction.vd)[0] = accumulator;
     return false;
@@ -377,11 +377,11 @@ inline auto reduce(VectorInstruction const &instruction, uint8_t const vs1) -> b
 // The mask-register logical instructions: vd.mask[i] = Op(vs2.mask[i], vs1.mask[i]). (They are always unmasked: vm = 0
 // is reserved, and applies the mask here.)
 template <MaskType Mask, auto Op>
-inline auto mask_logical(VectorInstruction const &instruction, uint8_t const vs1) -> bool
+inline auto mask_logical(VectorInstruction const &instruction, VectorSource const vs1) -> bool
 {
     MaskWriter vd{ instruction.reg<uint8_t>(instruction.vd) };
     auto const *const lhs = instruction.reg<uint8_t const>(instruction.vs2);
-    auto const *const rhs = instruction.reg<uint8_t const>(vs1);
+    auto const *const rhs = instruction.reg<uint8_t const>(vs1.vs1);
     OpContext ctx{};
     for_each_active<Mask>(instruction, ctx,
                           [&](size_t const i) { vd.set(i, Op(mask_bit(lhs, i), mask_bit(rhs, i), ctx)); });
