@@ -18,18 +18,6 @@
 /// \brief Internal: enums and helpers shared by the vector instruction sources
 //////////////////////////////////////////////////////////////////////////////////////
 
-/*
- * TODOs:
- * - Iterators should handle correct element size / truncating, but inner operations do it as well (SEW mask)
- *      -> Check if this is necessary
- *      -> E.g. Saturating add / sub
- * - Look over type punning again (vector field pointer)
- *      -> GCC allows union type punning
- *      -> Field pointer will likely switch to uint8_t * instead of void *
- * - Adapt header: Save space with macros
- * - Replace Load/Store instructions
- */
-
 #pragma once
 
 #include <cstddef>
@@ -151,6 +139,7 @@ inline constexpr uint64_t get_float_scalar(void *const float_scalar_field, unsig
     return nan_unbox(scalar, sew, flen);
 }
 
+// SEW of an instruction, from vtype[4:3]: 8 to 64 (the codes with vtype[5] set are reserved and set vill)
 inline constexpr auto decode_sew(uint32_t const vtype) -> unsigned
 {
     constexpr auto sew_offset = 3;
@@ -160,7 +149,18 @@ inline constexpr auto decode_sew(uint32_t const vtype) -> unsigned
     return 8 << vsew;
 }
 
-// LMUL as the fraction numerator / denominator (vtype[2:0]; the reserved 0b100 decodes to 1 like VTYPE::decode)
+// SEW of the full vsew field vtype[5:3], with the reserved codes as 128 to 1024: the vtype helpers and the raw loads
+// and stores of the C interface accept them
+inline constexpr auto decode_raw_sew(uint32_t const vtype) -> unsigned
+{
+    constexpr auto sew_offset = 3;
+    constexpr auto sew_bitmask = 0b111;
+
+    auto const vsew = (vtype >> sew_offset) & sew_bitmask;
+    return 8U << vsew;
+}
+
+// LMUL as the fraction numerator / denominator (vtype[2:0]; the reserved 0b100 decodes to 1)
 struct Lmul
 {
     unsigned numerator;

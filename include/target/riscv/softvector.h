@@ -22,7 +22,7 @@
 #ifndef __SOFTVECTOR_H__
 #define __SOFTVECTOR_H__
 
-#include "stdint.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C"

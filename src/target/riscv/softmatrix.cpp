@@ -15,7 +15,6 @@
  */
 
 #include <cstdint>
-#include <cstdio>
 #include <type_traits>
 #include "softvector.h"
 #include "softfloat_types.h"
@@ -64,10 +63,8 @@ inline constexpr void mmacc(T *vector_elements, unsigned vd, unsigned vs1, unsig
     using ResultType = std::make_signed_t<T>;
     auto *output_elements = reinterpret_cast<ResultType *>(vector_elements);
     auto const elements_per_register = vlen / sew;
-    // std::printf("SV VLEN %u, SEW %u\n", vlen, sew);
 
     // Accumulator C has a register group multiplier of MUL_C = (VLEN / SEW) / (Lambda^2)
-    // std::printf("LAMBDA %u\n", lambda);
     // auto const mul_C = elements_per_register / (lambda * lambda);
     // MUL_C in {1, 2, 4, 8, 16}
     // assert(mul_C == 1 || mul_C == 2 || mul_C == 4 || mul_C == 8 || mul_C == 16);
@@ -91,40 +88,26 @@ inline constexpr void mmacc(T *vector_elements, unsigned vd, unsigned vs1, unsig
     // = ((LMUL * VLEN * W) / SEW) / (Lambda * W * LMUL)    | Cross out LMUL & W
     // = (VLEN / SEW) / Lambda
     auto const dim_C = elements_per_register / lambda;
-    // std::printf("E per R %u, dim C %u, lambda %u\n", elements_per_register, dim_C, lambda);
 
     for (size_t row_C = 0; row_C < dim_C; ++row_C)
     {
         for (size_t col_C = 0; col_C < dim_C; ++col_C)
         {
             int64_t accumulator = 0;
-            // std::printf("C[%lu][%lu] =", row_C, col_C);
             for (size_t i_input = 0; i_input < K_eff; ++i_input)
             {
                 auto const vs_offset = (i_input / (lambda * widening)) * (elements_per_register * widening);
                 auto const vs_A_element = (row_C * lambda * widening) + (i_input % (lambda * widening));
                 auto const vs_B_element = (col_C * lambda * widening) + (i_input % (lambda * widening));
-                // auto const a = A_elements[vs_offset + vs_A_element];
-                // auto const b = B_elements[vs_offset + vs_B_element];
-                // std::printf("+ (v%lu[%lu] * v%lu[%lu]) ", vs1 + vs_offset, vs_A_element, vs2 + vs_offset,
-                // vs_B_element);
 
-                // std::printf("+ ([%u @ v%lu[%lu]] * [%u @ v%lu[%lu]]) ", a,
-                //             vs1 + (vs_offset / ((elements_per_register * widening))), vs_A_element, b,
-                //             vs2 + (vs_offset / ((elements_per_register * widening))), vs_B_element);
-
-                // std::printf("+ (%u * %u) ", a, b);
                 accumulator += sign_zero_extend(A_elements[vs_offset + vs_A_element], signed_A) *
                                sign_zero_extend(B_elements[vs_offset + vs_B_element], signed_B);
             }
 
             auto const vd_offset = (col_C / lambda) * elements_per_register;
             auto const vd_element = (row_C * lambda) + (col_C % lambda);
-            // std::printf("= %lu @ v%lu[%lu] \n", accumulator, vd + (vd_offset / elements_per_register), vd_element);
-            // std::printf("%lu | ", accumulator);
             C_elements[vd_offset + vd_element] += accumulator;
         }
-        // std::printf("\n\n");
     }
 }
 
@@ -157,18 +140,12 @@ inline constexpr void wmmacc(T_I *input_elements, T_O *output_elements, unsigned
     {
         for (size_t col_C = 0; col_C < dim_C; ++col_C)
         {
-            // std::printf("C[%lu][%lu] =", row_C, col_C);
             int64_t accumulator = 0;
             for (size_t i_input = 0; i_input < K_eff; ++i_input)
             {
                 auto const vs_offset = (i_input / row_elements_per_register) * (elements_per_register * widening);
                 auto const vs_A_element = (row_C * row_elements_per_register) + (i_input % row_elements_per_register);
                 auto const vs_B_element = (col_C * row_elements_per_register) + (i_input % row_elements_per_register);
-                // auto const a = A_elements[vs_offset + vs_A_element];
-                // auto const b = B_elements[vs_offset + vs_B_element];
-                // std::printf("+ ([%u @ v%lu[%lu]] * [%u @ v%lu[%lu]]) ", a,
-                //             vs1 + (vs_offset / ((elements_per_register * widening))), vs_A_element, b,
-                //             vs2 + (vs_offset / ((elements_per_register * widening))), vs_B_element);
                 accumulator += sign_zero_extend(A_elements[vs_offset + vs_A_element], signed_A) *
                                sign_zero_extend(B_elements[vs_offset + vs_B_element], signed_B);
             }
@@ -176,9 +153,7 @@ inline constexpr void wmmacc(T_I *input_elements, T_O *output_elements, unsigned
             auto const vd_offset = (col_C / lambda) * elements_per_register;
             auto const vd_element = (row_C * lambda) + (col_C % lambda);
             C_elements[vd_offset + vd_element] += accumulator;
-            // std::printf("= %lu @ v%lu[%lu] \n", accumulator, vd + (vd_offset / elements_per_register), vd_element);
         }
-        // std::printf("\n");
     }
 }
 

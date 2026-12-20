@@ -55,7 +55,6 @@ ADD_LIBRARY(${PROJECT_NAME} ${SOFTVECTOR_LIBRARY_TYPE}
     src/target/${TARGET_PLATFORM_NAME}/vector/vtype.cpp
     src/target/${TARGET_PLATFORM_NAME}/vector/load_store.cpp
     src/target/${TARGET_PLATFORM_NAME}/softmatrix.cpp
-    src/target/${TARGET_PLATFORM_NAME}/base/base.cpp
     src/target/${TARGET_PLATFORM_NAME}/arithmetic/softfloat-extension.cpp
     ${TARGET_SRCS}
 )

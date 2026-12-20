@@ -30,10 +30,13 @@
 namespace
 {
 
-// Registers per field of an access with the given EEW, or 0 if EMUL is not in [1/8, 8]
-uint8_t emul_field_registers(uint16_t const vtype, uint16_t const eew)
+constexpr unsigned n_vector_registers = 32;
+
+// Registers per field of an access with the given EEW, or 0 if EMUL is not in [1/8, 8] or the nf fields from vd have
+// more than 8 registers or go past v31 (spec 7.3 and 7.8)
+auto emul_field_registers(uint16_t const vtype, uint16_t const eew, uint8_t const nf, uint8_t const vd) -> uint8_t
 {
-    auto const sew = decode_sew(vtype);
+    auto const sew = decode_raw_sew(vtype);
     auto const lmul = decode_lmul(vtype);
     uint64_t const z_emul = static_cast<uint64_t>(eew) * lmul.numerator;
     uint64_t const n_emul = static_cast<uint64_t>(sew) * lmul.denominator;
@@ -41,15 +44,21 @@ uint8_t emul_field_registers(uint16_t const vtype, uint16_t const eew)
     {
         return 0;
     }
-    return VLSU::field_registers(eew, sew, lmul.numerator, lmul.denominator);
+    auto const registers = VLSU::field_registers(eew, sew, lmul.numerator, lmul.denominator);
+    unsigned const group_registers = nf * registers;
+    if ((group_registers > 8) || (vd + group_registers > n_vector_registers))
+    {
+        return 0;
+    }
+    return registers;
 }
 
 template <VLSU::Direction Dir>
-uint8_t strided_raw(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t const vm,
-                    uint16_t const eew, uint8_t const nf, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
-                    uint32_t const vl, uint64_t const mem_offset, int64_t const stride)
+auto strided_raw(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t const vm,
+                 uint16_t const eew, uint8_t const nf, uint8_t const vd, uint16_t const vstart, uint32_t const vlen,
+                 uint32_t const vl, uint64_t const mem_offset, int64_t const stride) -> uint8_t
 {
-    auto const field_registers = emul_field_registers(vtype, eew);
+    auto const field_registers = emul_field_registers(vtype, eew, nf, vd);
     if (field_registers == 0)
     {
         return 1;
@@ -92,7 +101,7 @@ uint8_t vload_segment_unitstride(void *const vector_field, uint8_t *const memory
                                  uint32_t const vlen, uint32_t const vl, uint64_t const mem_offset)
 {
     return strided_raw<VLSU::Direction::Load>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
-                                              mem_offset, pNF * (eew / 8));
+                                              mem_offset, static_cast<int64_t>(pNF) * (eew / 8));
 }
 
 uint8_t vload_segment_stride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
@@ -124,7 +133,7 @@ uint8_t vstore_segment_unitstride(void *const vector_field, uint8_t *const memor
                                   uint32_t const vlen, uint32_t const vl, uint64_t const mem_offset)
 {
     return strided_raw<VLSU::Direction::Store>(vector_field, memory, vtype, pVm, eew, pNF, vd, vstart, vlen, vl,
-                                               mem_offset, pNF * (eew / 8));
+                                               mem_offset, static_cast<int64_t>(pNF) * (eew / 8));
 }
 
 uint8_t vstore_segment_stride(void *const vector_field, uint8_t *const memory, uint16_t const vtype, uint8_t pVm,
